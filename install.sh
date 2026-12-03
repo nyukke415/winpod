@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # winpod を ~/.local/bin に入れ、アプリメニューに項目を登録する
 #   ./install.sh                         インストール (LINE の項目「LINE (winpod)」を登録)
-#   ./install.sh --app <名前> [表示名]   LINE以外のアプリの項目を登録 (~/.config/winpod/apps/<名前>.conf を使う。
-#                                        VMは ~/.local/share/winpod-<名前> に分けて作る)
+#   ./install.sh --app <名前> [表示名] [--separate]
+#                                        LINE以外のアプリの項目を登録 (~/.config/winpod/apps/<名前>.conf を使う)。
+#                                        既定はLINEと同じWindowsを使う (先に winpod add <名前> で入れておく)。
+#                                        --separate を付けると、そのアプリ専用のWindows (~/.local/share/winpod-<名前>) を使う
 #   ./install.sh --uninstall             ランチャーとメニュー項目を削除 (VMのデータは残す)
 set -euo pipefail
 
@@ -63,11 +65,19 @@ mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
 
 if [[ "${1:-}" == "--app" ]]; then
   app="${2:?アプリ名を指定してください (例: ./install.sh --app notepad メモ帳)}"
-  desktop_entry "$app" "${3:-$app} (winpod)" "Windowsアプリを仮想マシンで動かす (winpod)" \
-    "WINPOD_APP=$app WINPOD_HOME=$DATA/winpod-$app" "Utility;"
+  label="$app"; separate=0
+  for a in "${@:3}"; do [[ $a == --separate ]] && separate=1 || label="$a"; done
+  if (( separate )); then
+    desktop_entry "$app" "$label (winpod)" "Windowsアプリを仮想マシンで動かす (winpod)" \
+      "WINPOD_APP=$app WINPOD_HOME=$DATA/winpod-$app" "Utility;"
+    echo "初回は次のコマンドで、このアプリ専用のWindowsとアプリを入れてください:"
+    echo "  WINPOD_APP=$app WINPOD_HOME=$DATA/winpod-$app winpod install"
+  else
+    desktop_entry "$app" "$label (winpod)" "Windowsアプリを仮想マシンで動かす (winpod)" "WINPOD_APP=$app" "Utility;"
+    echo "まだなら、次のコマンドでアプリをWindowsに入れてください:"
+    echo "  winpod add $app"
+  fi
   refresh
-  echo "初回は次のコマンドでWindowsとアプリを入れてください:"
-  echo "  WINPOD_APP=$app WINPOD_HOME=$DATA/winpod-$app winpod install"
   exit 0
 fi
 

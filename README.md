@@ -172,6 +172,7 @@ winpod
 | `winpod desktop` | Windowsのデスクトップ全体を開く（トラブル調査や、アプリの設定を調べるとき用） |
 | `winpod screenshot` | VMの画面をPNGに保存（トラブル調査用） |
 | `winpod mics` | マイクの一覧（使うマイクを `WINPOD_MIC_DEVICE` で選ぶ用） |
+| `winpod add <名前>` | このWindowsにアプリを追加で入れる（「LINE以外のアプリで使う」を参照） |
 | `winpod google-ime` | Google日本語入力を入れ、Linux側のMozcの設定・辞書を移す（Googleの利用規約に同意して使うソフトです） |
 | `winpod tune` | 時刻合わせと軽量化の設定（古いVM向け。新しく作ったVMには最初から入っています） |
 | `winpod log` | ログを表示 |
@@ -211,20 +212,23 @@ WINPOD_IMAGE_NAME="Windows 11 Pro"           # 複数エディション入りISO
 
 winpod は、LINE以外のWindowsアプリにも使えます（LINE以外での動作はまだ十分に試していません）。アプリの情報は「プロファイル」という設定ファイルに書きます（LINEのプロファイルは winpod に組み込まれています）。
 
-**アプリを増やすと、そのアプリ用のWindowsがもう1つ必要になります。** winpod は「Windowsの画面そのもの」をアプリのウィンドウとして見せる仕組みなので、1つのWindowsで動かせるアプリは1つだけです。アプリを1つ増やすごとに、次のものが要ります。
+使い方は2通りあります。
 
-- Windowsのインストール（30分ほど。自動で進みます）
-- ディスク 約20GB（Windowsの仮想ディスク。ISO（約5GB）は、`WINPOD_ISO=~/.local/share/winpod/windows11-ja.iso` のように指定すれば、LINEのものを使い回せます）
-- 同時に動かす場合は、そのぶんのメモリ（3GB程度）
-- 評価版でなければ、Windowsのライセンスがもう1つ
+| | 1つのWindowsで切り替える（おすすめ） | アプリごとにWindowsを分ける |
+|---|---|---|
+| 入れ方 | `winpod add <名前>` | `WINPOD_HOME` を変えて `winpod install` |
+| 同時に表示できるアプリ | 1つ（切り替えると、前のアプリは最小化されて後ろで動き続ける） | Windowsの数だけ |
+| 追加で必要なもの | ほぼ無し（アプリの分のディスクだけ） | Windowsのインストール（30分ほど）、ディスク 約20GB、同時に動かすぶんのメモリ（3GB程度）、評価版でなければWindowsのライセンス |
 
-### 手順（例：メモ帳を `notepad` という名前で使う）
+winpod は「Windowsの画面そのもの」をアプリのウィンドウとして見せる仕組みなので、1つのWindowsから同時に表示できるアプリは1つだけです。ふだんは切り替えて使い、どうしても2つを並べて使いたいときだけWindowsを分けてください。
 
-1. [`apps/example.conf`](apps/example.conf) を `~/.config/winpod/apps/notepad.conf` にコピーし、インストーラのURL・起動するプログラム・プロセス名などを書き換えます
-2. そのアプリ用のWindowsをインストールします（LINEのVMとは別に、`WINPOD_HOME` の場所に作られます）
+### 1つのWindowsで切り替える（例：メモ帳を `notepad` という名前で使う）
+
+1. [`apps/example.conf`](apps/example.conf) を `~/.config/winpod/apps/notepad.conf` にコピーし、インストーラのURL・起動するプログラム・プロセス名などを書き換えます（書き方は下の「プロファイルの書き方」）
+2. 今のWindowsにアプリを入れます。ウィンドウに案内の窓が出たら「OK」、続くWindowsの確認画面で「はい」を押してください
 
 ```bash
-WINPOD_APP=notepad WINPOD_HOME=~/.local/share/winpod-notepad winpod install
+winpod add notepad
 ```
 
 3. アプリメニューとDockに出します（任意）
@@ -233,11 +237,28 @@ WINPOD_APP=notepad WINPOD_HOME=~/.local/share/winpod-notepad winpod install
 ./install.sh --app notepad メモ帳
 ```
 
-4. メニューから起動するか、次のコマンドで起動します
+4. メニューから起動するか、次のコマンドで切り替えます。LINEに戻すときは、LINEのメニュー項目か `winpod` で戻ります
 
 ```bash
-WINPOD_APP=notepad WINPOD_HOME=~/.local/share/winpod-notepad winpod
+WINPOD_APP=notepad winpod
 ```
+
+- 切り替えると、前のアプリ（LINEなど）は閉じずに最小化され、Windowsの中で動き続けます。LINEの通知も届き、DockのLINEのアイコンが目立ちます
+- `winpod stop` や `winpod shutdown` は、どのアプリから実行しても、Windows全体が一時停止・シャットダウンします
+
+### アプリごとにWindowsを分ける
+
+プロファイルを書いたら（上の手順1）、`WINPOD_HOME` に別の場所を指定してインストールします。
+
+```bash
+WINPOD_APP=notepad WINPOD_HOME=~/.local/share/winpod-notepad winpod install
+```
+
+```bash
+./install.sh --app notepad メモ帳 --separate
+```
+
+起動やほかのコマンドも、同じく `WINPOD_APP` と `WINPOD_HOME` を付けて実行します（メニュー項目からなら付けなくて大丈夫です）。ISO（約5GB）は、`WINPOD_ISO=~/.local/share/winpod/windows11-ja.iso` のように指定すれば、LINEのものを使い回せます。
 
 ### プロファイルの書き方
 
@@ -257,9 +278,8 @@ WINPOD_APP=notepad WINPOD_HOME=~/.local/share/winpod-notepad winpod
 
 値を調べるには、`winpod desktop` でWindowsのデスクトップ全体を開くと、タスク マネージャーやエクスプローラーを使えて便利です。無人インストールがうまくいかなかったときは、インストーラがWindowsのデスクトップに置かれるので、`winpod desktop` から手動でインストールできます。
 
-### そのほか
+### ウィンドウの合わせ方
 
-- `winpod stop` などのほかのコマンドも、同じく `WINPOD_APP` と `WINPOD_HOME` を付けて実行します（メニュー項目の右クリックからも、一時停止・シャットダウンができます）
 - ウィンドウの合わせ方は、プロファイルの `APP_FIT` で選べます。`always`（いつも画面いっぱい。LINEの既定）、`once`（最初に1回だけ合わせ、後は自分で動かす）、`off`（合わせない）
 
 ## Windowsのライセンスについて

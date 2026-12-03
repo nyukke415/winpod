@@ -255,6 +255,16 @@ public static class LvW {
   [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
   // 別のウィンドウを前面にする。Windowsは裏のプロセスが勝手に前面を変えるのを禁じているので、
   // 今の前面ウィンドウの入力に一時的に相乗りしてから切り替える
+  public static string ProcName(IntPtr h) {
+    uint p; GetWindowThreadProcessId(h, out p);
+    try { return System.Diagnostics.Process.GetProcessById((int)p).ProcessName; } catch { return "?"; }
+  }
+  // 指定プロセスの見えているトップレベルウィンドウをすべて最小化する (アプリを切り替えたとき、前のアプリを後ろに下げる)
+  public static void MinimizeAll(HashSet<uint> pids) {
+    EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p);
+      if (pids.Contains(p) && IsWindowVisible(h) && GetWindow(h, 4) == IntPtr.Zero) ShowWindow(h, 6);
+      return true; }, IntPtr.Zero);
+  }
   public static string FgName() {
     uint p; GetWindowThreadProcessId(GetForegroundWindow(), out p);
     try { return System.Diagnostics.Process.GetProcessById((int)p).ProcessName; } catch { return "?"; }
@@ -428,10 +438,10 @@ using System; using System.Threading; using System.Runtime.InteropServices; usin
 public class LvFlash : NativeWindow {
   [DllImport("user32.dll")] static extern bool RegisterShellHookWindow(IntPtr h);
   [DllImport("user32.dll")] static extern uint RegisterWindowMessage(string s);
-  static uint msg; public static int Count;
+  static uint msg; public static int Count; public static IntPtr Last;
   protected override void WndProc(ref Message m) {
     // HSHELL_FLASH (0x8006): どれかのウィンドウが FlashWindow で点滅した
-    if (msg != 0 && m.Msg == (int)msg && m.WParam.ToInt64() == 0x8006) Interlocked.Increment(ref Count);
+    if (msg != 0 && m.Msg == (int)msg && m.WParam.ToInt64() == 0x8006) { Last = m.LParam; Interlocked.Increment(ref Count); }
     base.WndProc(ref m);
   }
   public static void Start() {
@@ -454,12 +464,13 @@ if ($env:WINPOD_VALIDATE -or $env:LINEVM_VALIDATE) {
 }
 [LvKey]::Start()
 # 動かすアプリ (Linux側の winpod が app.conf に書く。無ければ LINE)
-$appProcs = @('LINE'); $appTitle = 'LINE'; $appFit = 'always'
+$appProcs = @('LINE'); $appTitle = 'LINE'; $appFit = 'always'; $prevProcs = @('LINE'); $appReady = $false
 $launcher = "$env:LOCALAPPDATA\LINE\bin\LineLauncher.exe"
 $fitted = New-Object 'System.Collections.Generic.HashSet[IntPtr]'
 function Read-App {
   $f = '\\tsclient\winpod\app.conf'
   if (-not (Test-Path $f)) { return }
+  $before = ($script:appProcs -join ',') + '|' + $script:launcher
   foreach ($line in Get-Content $f -Encoding UTF8) {
     $kv = $line.Split('=', 2); if ($kv.Count -ne 2) { continue }
     $v = $kv[1].Trim()
@@ -470,6 +481,15 @@ function Read-App {
       'fit'      { if ($v -in 'always', 'once', 'off') { $script:appFit = $v } }
     }
   }
+  # アプリが切り替わった: 前のアプリは閉じずに最小化して後ろに下げ (LINEなら通知を受け取り続ける)、新しいアプリをすぐ出す
+  if ($before -ne (($script:appProcs -join ',') + '|' + $script:launcher) -and $script:appReady) {
+    $old = New-Object 'System.Collections.Generic.HashSet[uint32]'
+    Get-Process -Name $script:prevProcs | ForEach-Object { if ($script:appProcs -notcontains $_.ProcessName) { [void]$old.Add([uint32]$_.Id) } }
+    [LvW]::MinimizeAll($old)
+    $script:fitted.Clear(); $script:framed = [IntPtr]::Zero; $script:fitKey = ''; $script:lastStart = [datetime]::MinValue
+    Start-Line
+  }
+  $script:prevProcs = $script:appProcs; $script:appReady = $true
 }
 $self = $PSCommandPath
 $ver = (Get-FileHash $self).Hash.Substring(0, 8)
@@ -479,7 +499,7 @@ $badHash = ''
 $framed = [IntPtr]::Zero
 $fitKey = ''; $fitTries = 0
 function Start-Line {
-  # 起動中のLINEに対して実行すると、隠れているウィンドウが前に出てくる
+  # 起動中のアプリ(LINEなど)に対して実行すると、隠れているウィンドウが前に出てくる
   if (((Get-Date) - $script:lastStart).TotalSeconds -lt 8) { return }
   $script:lastStart = Get-Date
   if (Test-Path $launcher) { Start-Process $launcher }
@@ -616,12 +636,14 @@ while ($true) {
   Sync-Focus $h
   if (([LvFlash] -as [type]) -and [LvFlash]::Count -ne $flashSeen) {
     $flashSeen = [LvFlash]::Count
-    Set-Content '\\tsclient\winpod\attention.txt' ([DateTime]::Now.Ticks)
+    # どのアプリが通知したかも書く (Linux側で、そのアプリのDockのアイコンを目立たせる)
+    Set-Content '\\tsclient\winpod\attention.txt' ("" + [DateTime]::Now.Ticks + " " + [LvW]::ProcName([LvFlash]::Last))
   }
-  if (($n % 40) -eq 0) { Update-Self; Run-Tasks; Read-App; Read-Keys }
+  if (($n % 4) -eq 0) { Read-App }
+  if (($n % 40) -eq 0) { Update-Self; Run-Tasks; Read-Keys }
   if (($n % 12) -eq 0 -and (Test-Path '\\tsclient\winpod')) {
     # 状態をLinux側に書き出す (winpod の不具合調査用。画面とLINEの大きさだけ)
-    $st = @("time " + (Get-Date -Format 'HH:mm:ss'), "screen " + [LvW]::Screen(), "ver " + $ver, "tasks " + $taskInfo, ("keys tilde={0} lshift={1} colon={2} mozc={3}" -f [LvKey]::Shift0Tilde, [LvKey]::LShiftTap, [LvKey]::CtrlColon, [LvKey]::MozcKeys), ("flash=" + [bool]([LvFlash] -as [type]) + " focus=" + $focus + " fg=" + [LvW]::FgName()))
+    $st = @("time " + (Get-Date -Format 'HH:mm:ss'), "screen " + [LvW]::Screen(), "ver " + $ver, "tasks " + $taskInfo, ("keys tilde={0} lshift={1} colon={2} mozc={3}" -f [LvKey]::Shift0Tilde, [LvKey]::LShiftTap, [LvKey]::CtrlColon, [LvKey]::MozcKeys), ("flash=" + [bool]([LvFlash] -as [type]) + " focus=" + $focus + " fg=" + [LvW]::FgName()), ("app=" + $appProcs[0] + " launcher=" + [bool](Test-Path $launcher)))
     foreach ($tp in $taskProcs) {
       $e = (Get-Content $tp[2] -Raw -ErrorAction SilentlyContinue); if ($e) { $e = $e.Substring(0, [Math]::Min(300, $e.Length)) -replace "\s+", ' ' }
       $st += "task " + $tp[0] + " exited=" + $tp[1].HasExited + " code=" + $tp[1].ExitCode + " err=" + $e
@@ -1108,7 +1130,7 @@ cmd_install() {
   [[ -f "$DISK" && -f "$SEED_ISO" ]] || cmd_setup
   vm_running && die "VMは既に起動中です。'winpod stop' で止めてから実行してください。"
   if [[ -f "$INSTALLED_STAMP" ]]; then
-    warn "既にインストール済みです。やり直す場合は 'winpod reset' を実行してください。"
+    warn "既にインストール済みです。このWindowsにアプリを追加するなら 'winpod add <名前>'、作り直すなら 'winpod reset' を実行してください。"
     return 1
   fi
   start_swtpm
@@ -1465,30 +1487,38 @@ share_folder_args() {
 attention_bridge() {
   python3 -c 'from gi.repository import Gio' 2>/dev/null || return 0
   pkill -f -- '^python3 -I - winpod-attention' 2>/dev/null || true
-  python3 -I - winpod-attention "$1" "$SHARE_DIR" "$APP_DESKTOP_ID" <<'EOF' >>"$LOG_FILE" 2>&1 &
+  python3 -I - winpod-attention "$1" "$SHARE_DIR" "$APP_DESKTOP_ID" "$(app_process_map)" <<'EOF' >>"$LOG_FILE" 2>&1 &
 import os, sys, time
 from gi.repository import Gio, GLib
 pid, share, desktop_id = int(sys.argv[2]), sys.argv[3], sys.argv[4]
+# プロセス名 → そのアプリのメニュー項目 (同じWindowsに入れた別のアプリが通知したら、そのアプリのアイコンを目立たせる)
+procmap = dict(kv.split('=', 1) for kv in sys.argv[5].split(',') if '=' in kv)
 bus = Gio.bus_get_sync(Gio.BusType.SESSION)
-def set_urgent(on):
+def set_urgent(on, desk=None):
     bus.emit_signal(None, '/com/canonical/unity/launcherentry/winpod', 'com.canonical.Unity.LauncherEntry', 'Update',
-                    GLib.Variant('(sa{sv})', ('application://%s.desktop' % desktop_id, {'urgent': GLib.Variant('b', on)})))
+                    GLib.Variant('(sa{sv})', ('application://%s.desktop' % (desk or desktop_id), {'urgent': GLib.Variant('b', on)})))
     bus.flush_sync(None)
 def read(name):
     try:
         with open(os.path.join(share, name)) as f: return f.read().strip()
     except OSError: return ''
-seen, urgent = read('attention.txt'), False
+seen, urgent, others = read('attention.txt'), False, set()
 while True:
     try: os.kill(pid, 0)
     except OSError: break
     a, focused = read('attention.txt'), read('focus.txt') != '0'
     if a != seen:
         seen = a
-        if not focused and not urgent: set_urgent(True); urgent = True
+        parts = a.split()
+        desk = procmap.get(parts[1].lower(), desktop_id) if len(parts) > 1 else desktop_id
+        if desk != desktop_id:
+            # 後ろで動いている別のアプリ(例: メモ帳を表示中のLINE)の通知は、見ていても目立たせる
+            if desk not in others: set_urgent(True, desk); others.add(desk)
+        elif not focused and not urgent: set_urgent(True); urgent = True
     if focused and urgent: set_urgent(False); urgent = False
     time.sleep(1)
 if urgent: set_urgent(False)
+for desk in others: set_urgent(False, desk)
 EOF
   disown
 }
@@ -1500,6 +1530,15 @@ focus_filter() {
     /SDL_EVENT_WINDOW_FOCUS_LOST/   { print "0" > f; close(f); print "[focus] lost"; fflush(); next }
     keep == 0 && /\[DEBUG\]\[com\.freerdp\.client\.SDL\]/ { next }
     { print; fflush() }'
+}
+
+# 知っているアプリ (LINE と ~/.config/winpod/apps/*.conf) の「プロセス名=メニュー項目名」をカンマ区切りで出す
+app_process_map() {
+  local name out=() f
+  for name in line $(for f in "$WINPOD_APPS_DIR"/*.conf; do [[ -f $f ]] && basename "$f" .conf; done); do
+    out+=("$( WINPOD_APP="$name"; load_app_profile; local p; for p in ${APP_PROCESS//,/ }; do printf '%s=%s,' "${p,,}" "$APP_DESKTOP_ID"; done )")
+  done
+  local IFS=; echo "${out[*]}"
 }
 
 # 動かすアプリの情報を、Windows側の常駐スクリプトが読む形で共有フォルダに置く
@@ -1825,6 +1864,77 @@ PS1
   die "時間内に終わりませんでした。ログ: $SHARE_DIR/google-ime.log"
 }
 
+# winpod add <名前>: 動いているWindowsに、別のアプリをプロファイルのとおりに追加でインストールする。
+# 1つのWindowsに複数のアプリを入れておき、WINPOD_APP=<名前> winpod (またはメニュー項目) で表示するアプリを切り替えられる
+cmd_add() {
+  local name="${1:-}"
+  [[ -n $name ]] || die "使い方: winpod add <アプリ名>   (プロファイルは $WINPOD_APPS_DIR/<アプリ名>.conf)"
+  [[ -f "$INSTALLED_STAMP" ]] || die "まだWindowsが入っていません。'winpod install' を先に実行してください。"
+  local shown="$WINPOD_APP"
+  WINPOD_APP="$name"; load_app_profile; require_app
+  local add_name="$APP_NAME"
+  mkdir -p "$SHARE_DIR/tasks"; rm -f "$SHARE_DIR/add.log"
+  {
+  printf '\xEF\xBB\xBF'
+  echo "# 実行要求: $(date '+%F %T')"
+  guest_task_prelude
+  printf '$name = %s; $url = %s; $instArgs = %s; $launcher = [Environment]::ExpandEnvironmentVariables(%s); $appx = %s\n' \
+    "'${APP_NAME//\'/\'\'}'" "'${APP_INSTALLER_URL//\'/\'\'}'" "'${APP_INSTALLER_ARGS//\'/\'\'}'" "'${APP_LAUNCHER//\'/\'\'}'" "'${APP_APPX//\'/\'\'}'"
+  cat <<'PS1'
+# winpod add: アプリをインストールする (インストーラは管理者として実行する)
+$ErrorActionPreference = 'SilentlyContinue'
+$log = '\\tsclient\winpod\add.log'
+function L($m) { (Get-Date -Format 'HH:mm:ss') + ' ' + $m | Add-Content $log }
+L 'start'
+if (-not (Test-Path $launcher)) {
+  if (-not $url) { L "ERROR インストーラのURL(APP_INSTALLER_URL)が空で、起動するプログラムもありません: $launcher"; exit 1 }
+  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+  $ext = if ($url -match '\.msi($|\?)') { '.msi' } else { '.exe' }
+  $out = "$env:TEMP\winpod-add-installer$ext"
+  Remove-Item $out -Force
+  for ($i = 0; $i -lt 5 -and -not (Test-Path $out); $i++) {
+    try { Invoke-WebRequest -Uri $url -OutFile $out -UseBasicParsing } catch { Start-Sleep 5 }
+  }
+  if (-not (Test-Path $out)) { L 'ERROR インストーラをダウンロードできませんでした'; exit 1 }
+  L 'downloaded; waiting for OK in the dialog'
+  if (-not (Confirm-Admin "$name をインストールします。")) { L 'ERROR cancelled'; exit 1 }
+  L 'installing (approve the Windows prompt)'
+  if ($ext -eq '.msi') { Start-Process msiexec.exe -ArgumentList ('/i "' + $out + '" ' + $instArgs) -Verb RunAs }
+  elseif ($instArgs) { Start-Process $out -ArgumentList $instArgs -Verb RunAs } else { Start-Process $out -Verb RunAs }
+  for ($i = 0; $i -lt 180 -and -not (Test-Path $launcher); $i++) { Start-Sleep 5 }
+  if (-not (Test-Path $launcher)) { L "ERROR インストールが終わりませんでした (起動するプログラムが見つかりません: $launcher)"; exit 1 }
+}
+# パッケージアプリとしても登録されるアプリは、マイク・カメラの許可を出す
+if ($appx) {
+  $cs = 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore'
+  foreach ($pkg in (Get-AppxPackage $appx | Select-Object -ExpandProperty PackageFamilyName)) {
+    foreach ($c in 'microphone', 'webcam') { New-Item "$cs\$c\$pkg" -Force | Out-Null; Set-ItemProperty "$cs\$c\$pkg" -Name Value -Value Allow }
+  }
+}
+L 'done'
+PS1
+  } >"$SHARE_DIR/tasks/20-add-$name.ps1"
+  # 作業はWindows側の常駐スクリプトが行うので、ウィンドウが開いていなければ (今のアプリのまま) 開く
+  if ! pgrep -f -- "$(rdp_pattern)" >/dev/null; then ( WINPOD_APP="$shown"; load_app_profile; cmd_run ); fi
+  info "${add_name} をこのWindowsに入れます。ウィンドウに案内の窓が出たら「OK」、続くWindowsの確認画面で「はい」を押してください。"
+  local i last="" cur
+  for ((i = 0; i < 600; i++)); do
+    if [[ -f "$SHARE_DIR/add.log" ]]; then
+      cur="$(tail -n 1 "$SHARE_DIR/add.log")"
+      [[ "$cur" != "$last" ]] && { echo "  $cur"; last="$cur"; }
+      if [[ "$cur" == *" done"* ]]; then
+        rm -f "$SHARE_DIR/tasks/20-add-$name.ps1"
+        info "入れました。次のコマンド (または ./install.sh --app $name で作るメニュー項目) で切り替えて使えます:"
+        info "  WINPOD_APP=$name winpod"
+        return 0
+      fi
+      [[ "$cur" == *ERROR* ]] && { rm -f "$SHARE_DIR/tasks/20-add-$name.ps1"; die "失敗しました: $cur"; }
+    fi
+    sleep 2
+  done
+  die "時間内に終わりませんでした。ログ: $SHARE_DIR/add.log"
+}
+
 # マイクの一覧 (WINPOD_MIC_DEVICE に書く名前を調べる用)
 cmd_mics() {
   if have pactl; then pactl list sources short | awk '$2 !~ /\.monitor$/ {print "  " $2}'
@@ -1938,6 +2048,8 @@ ${C_B}winpod $VERSION${C_0} - Windowsアプリ(既定はLINE)を仮想マシン�
   shutdown    Windowsをシャットダウン
   status      現在の状態を表示
   doctor      必要なものが揃っているか診断
+  add <名前>  このWindowsにアプリを追加で入れる (プロファイルは $WINPOD_APPS_DIR/<名前>.conf)。
+              WINPOD_APP=<名前> winpod で表示するアプリを切り替える
   google-ime  Google日本語入力を入れ、Linux側のMozcの設定・辞書を移す (Googleの利用規約あり)
   mics        マイクの一覧 (使うマイクを選ぶ用)
   tune        Windowsの時刻合わせと軽量化の設定 (古いVM向け。管理者の確認が1回出る)
@@ -1985,6 +2097,7 @@ main() {
     status)           cmd_status ;;
     doctor|check)     cmd_doctor ;;
     google-ime)       cmd_google_ime ;;
+    add)              cmd_add "$@" ;;
     tune)             cmd_tune ;;
     mics)             cmd_mics ;;
     log|logs)         [[ -f "$LOG_FILE" ]] && "${PAGER:-less}" "$LOG_FILE" || echo "ログはまだありません。" ;;
