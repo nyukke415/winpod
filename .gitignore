@@ -1,0 +1,9 @@
+# 調査用のログや一時ファイル (公開しない)
+.diag/
+*.log
+*.png
+*.iso
+*.qcow2
+*.fd
+core
+core.*

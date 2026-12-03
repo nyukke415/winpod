@@ -1,0 +1,1994 @@
+#!/usr/bin/env bash
+# winpod - Windowsアプリ(既定はLINE)を、本物のWindowsを動かす仮想マシンでLinuxアプリのように使うランチャー (旧名 linevm)
+#
+# Wineと違い、QEMU/KVM上で本物のWindowsを動かし、その中にLINEを入れる。
+# Ubuntu側にはLINEだけを映したウィンドウが1枚出る (マイク・スピーカー・クリップボードはUbuntuのものを使う)。
+# 本物のWindowsなので、LINEはそのまま動き、音声/ビデオ通話も使える。
+# root権限は不要 (kvmグループに入っていればよい)。すべてこのユーザのデータ領域で完結する。
+#
+# 使い方: winpod help
+
+set -euo pipefail
+
+VERSION="1.1.0"
+USER="${USER:-$(id -un)}"
+
+# ---------------------------------------------------------------------------
+# 設定 (環境変数で上書き可能)
+# ---------------------------------------------------------------------------
+# 旧名 linevm からの引き継ぎ: 設定ファイル (~/.config/linevm/config) と LINEVM_* の設定、
+# データ (~/.local/share/linevm) を、winpod のものが無ければそのまま使う・移す
+LEGACY_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/linevm/config"
+LEGACY_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/linevm"
+WINPOD_CONFIG="${WINPOD_CONFIG:-${LINEVM_CONFIG:-}}"
+if [[ -z $WINPOD_CONFIG ]]; then
+  WINPOD_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/winpod/config"
+  [[ ! -e $WINPOD_CONFIG && -e $LEGACY_CONFIG ]] && WINPOD_CONFIG="$LEGACY_CONFIG"
+fi
+# shellcheck disable=SC1090
+[[ -f "$WINPOD_CONFIG" ]] && source "$WINPOD_CONFIG"
+for _v in $(compgen -v LINEVM_ || true); do
+  _n="WINPOD_${_v#LINEVM_}"; [[ -z ${!_n+x} ]] && printf -v "$_n" '%s' "${!_v}"
+done
+unset _v _n
+if [[ -z ${WINPOD_HOME:-} ]]; then
+  WINPOD_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/winpod"
+  if [[ ! -e $WINPOD_HOME && -d $LEGACY_HOME ]]; then
+    if [[ -f $LEGACY_HOME/qemu.pid ]] && kill -0 "$(<"$LEGACY_HOME/qemu.pid")" 2>/dev/null; then
+      WINPOD_HOME="$LEGACY_HOME"   # 旧名のまま動いているVMは、止まるまでそのまま使う
+    else
+      mv "$LEGACY_HOME" "$WINPOD_HOME" && touch "$WINPOD_HOME/.from-linevm"
+    fi
+  fi
+fi
+# linevm で作ったVM: Windows側の古い常駐スクリプトは共有フォルダを \\tsclient\linevm として探すので、その名前でも見せる
+WINPOD_LEGACY=0
+[[ -f $WINPOD_HOME/.from-linevm || ${WINPOD_HOME##*/} == linevm ]] && WINPOD_LEGACY=1
+
+WINPOD_RAM="${WINPOD_RAM:-3072}"          # VMに割り当てるメモリ(MB)。LINEだけなら3GBで足りる (確保 約2.4GB、うち実使用 約1.7GB)
+WINPOD_CPUS="${WINPOD_CPUS:-4}"           # VMに割り当てる仮想CPU数
+WINPOD_DISK_GB="${WINPOD_DISK_GB:-64}"    # 仮想ディスクのサイズ(GB)
+WINPOD_RDP_PORT="${WINPOD_RDP_PORT:-13389}"  # ホスト側のRDP転送ポート (127.0.0.1のみ)
+WINPOD_RDP_AUDIO="${WINPOD_RDP_AUDIO:-pulse}" # RDP音声バックエンド (pulse/pipewireが無ければ sys:oss 等)
+WINPOD_WINDOW_SIZE="${WINPOD_WINDOW_SIZE:-1000x900}"  # LINEウィンドウの最初の大きさ (後から自由に変えられる)
+# --- キー操作の補正 (Windows側で行う) ---
+WINPOD_SHIFT0_TILDE="${WINPOD_SHIFT0_TILDE:-off}"   # on: Shift+0 で「~」(Linuxの日本語配列と同じ)。Windowsの日本語配列では何も出ない
+WINPOD_IME_TOGGLE_KEYS="${WINPOD_IME_TOGGLE_KEYS:-}" # 日本語入力オン/オフに使う追加のキー (カンマ区切り)
+                                                    #   lshift-tap : 左Shiftを単独で押して離す (fcitx5 の「一時切り替え」と同じ)
+                                                    #   ctrl-colon : Ctrl+:
+WINPOD_CLIP_IMAGE="${WINPOD_CLIP_IMAGE:-on}"         # on: Linuxでコピーした画像(PNG)をLINEに貼れるようにする (下の clip_bridge)
+WINPOD_MOZC_KEYS="${WINPOD_MOZC_KEYS:-off}"         # on: 日本語入力中の Ctrl+. / Ctrl+, を F7(カタカナ) / F10(英数) に置き換える
+                                                    #     (Mozcで Ctrl+. 等を使う設定にしている人向け。Windows版では効かないため)
+WINPOD_WIN_PAGEFILE="${WINPOD_WIN_PAGEFILE:-on}"  # Windowsのページファイル: on=自動管理 / off=無効 (書き込みは減るが、メモリ不足でアプリが落ちることがある)
+WINPOD_SHARE_FOLDERS="${WINPOD_SHARE_FOLDERS:-}"  # Windowsに見せるLinuxのフォルダ (カンマ区切り。例: ~/Downloads,~/Pictures)
+                                                  #   LINEの「ファイルを選択」や保存先で選べるようになる。「名前=パス」で表示名も指定できる
+                                                  #   変更は次に winpod run したとき(ウィンドウを開き直したとき)に反映される
+WINPOD_MIC_DEVICE="${WINPOD_MIC_DEVICE:-}"    # 使うマイク (空ならUbuntuの既定。例: alsa_input.usb-...  一覧は winpod mics)
+WINPOD_SPEAKER_DEVICE="${WINPOD_SPEAKER_DEVICE:-}"  # 使うスピーカー (空ならUbuntuの既定)
+
+# Windows のインストールISO。
+#  既定: Windows 11 Enterprise LTSC 評価版の日本語版 (Microsoft公式・無償)。
+#        日本語IMEが最初から入っている。※評価版のビルド自体に期限があり、2026年時点で期限切れ
+#        (約1時間ごとに自動シャットダウンする)。常用するには製品版を使うこと。
+#  製品版: Microsoft公式の Windows 11 日本語ISO を WINPOD_ISO に、Pro のキーを WINPOD_PRODUCT_KEY に設定する。
+#        (Home版はリモートデスクトップのホストになれないため不可)
+WINPOD_ISO_URL="${WINPOD_ISO_URL:-https://software-static.download.prss.microsoft.com/dbazure/888969d5-f34g-4e03-ac9d-1f9786c66749/26100.1742.240906-0331.ge_release_svc_refresh_CLIENT_LTSC_EVAL_x64FRE_ja-jp.iso}"
+WINPOD_ISO="${WINPOD_ISO:-}"                    # 手元のISOを使う場合のパス
+WINPOD_PRODUCT_KEY="${WINPOD_PRODUCT_KEY:-}"    # 製品版のプロダクトキー (空なら評価版として入れる)
+WINPOD_IMAGE_NAME="${WINPOD_IMAGE_NAME:-}"      # 複数エディション入りISOの場合の選択 (例: "Windows 11 Pro")
+WINPOD_LANG="${WINPOD_LANG:-ja-JP}"             # ISOの言語 (UI言語はISOと一致させる必要がある)。地域の設定にも使う
+WINPOD_KEYBOARD="${WINPOD_KEYBOARD:-auto}"      # キーボード配列: jp (日本語) / us (英語) / 0x00000407 などWindowsの配列ID / auto (Linuxの設定から)
+WINPOD_TIMEZONE="${WINPOD_TIMEZONE:-auto}"      # Windowsのタイムゾーン名 (例: "Tokyo Standard Time") / auto (Linuxの設定から。インストール時だけ使う)
+
+# ---------------------------------------------------------------------------
+# アプリのプロファイル: Windowsの中で動かすアプリの情報。LINE は組み込み。
+# ほかのアプリは ~/.config/winpod/apps/<名前>.conf に同じ項目を書き、WINPOD_APP=<名前> で選ぶ。
+# (1つのWindowsで動かすのは1つのアプリ。別のアプリは WINPOD_HOME を変えて別のVMにする)
+# ---------------------------------------------------------------------------
+WINPOD_APP="${WINPOD_APP:-line}"
+WINPOD_APPS_DIR="${WINPOD_APPS_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/winpod/apps}"
+APP_PROFILE_ERROR=""
+load_app_profile() {
+  APP_NAME="" APP_INSTALLER_URL="" APP_INSTALLER_ARGS="" APP_LAUNCHER="" APP_PROCESS="" APP_WINDOW_TITLE=""
+  APP_FIT="always" APP_APPX="" APP_STOP_PROCESSES=""
+  if [[ $WINPOD_APP == line ]]; then
+    APP_NAME="LINE"
+    # LINE公式インストーラ本体 (ダウンローダではなく実体)。NSIS製なので /S で無人インストールできる
+    APP_INSTALLER_URL="${LINE_INSTALLER_URL:-https://desktop.line-scdn.net/win/bin/real/installer/LineInst.exe}"
+    APP_INSTALLER_ARGS="/S"
+    APP_LAUNCHER='%LOCALAPPDATA%\LINE\bin\LineLauncher.exe'
+    APP_PROCESS="LINE"
+    APP_WINDOW_TITLE="LINE"           # スタンプ選択などのポップアップと区別するため、メイン画面のタイトルで探す
+    APP_FIT="always"
+    APP_APPX="*LINE*"                 # パッケージアプリとしても登録されるので、マイク/カメラの許可を出す
+    APP_STOP_PROCESSES="LINE,LineCall,LineMediaPlayer"
+  fi
+  local f="$WINPOD_APPS_DIR/$WINPOD_APP.conf"
+  # shellcheck disable=SC1090
+  [[ -f $f ]] && source "$f"
+  if [[ -z $APP_NAME || -z $APP_LAUNCHER || -z $APP_PROCESS ]]; then
+    APP_PROFILE_ERROR="アプリ '$WINPOD_APP' のプロファイルがありません (または APP_NAME / APP_LAUNCHER / APP_PROCESS が空です): $f"
+    APP_NAME="${APP_NAME:-$WINPOD_APP}"
+  fi
+  case $APP_FIT in always|once|off) ;; *) APP_PROFILE_ERROR="APP_FIT は always / once / off のどれかにしてください ($APP_FIT)";; esac
+  APP_STOP_PROCESSES="${APP_STOP_PROCESSES:-$APP_PROCESS}"
+  APP_WMCLASS="winpod-$WINPOD_APP"    # Ubuntu側のウィンドウの名前 (Dockのアイコンと結び付ける)
+  # アプリメニューの項目 (.desktop) の名前
+  APP_DESKTOP_ID="winpod-$WINPOD_APP"
+}
+load_app_profile
+require_app() { [[ -z $APP_PROFILE_ERROR ]] || die "$APP_PROFILE_ERROR"; }
+
+# VM内のWindowsローカルアカウント (LINEを動かすためだけのもの)。
+# RDPは 127.0.0.1 にしか開かないが、同じPCの別ユーザーも接続できるので、パスワードはインストールごとに
+# ランダムに作り、本人だけが読めるファイル ($WINPOD_HOME/winpass) に保存する。
+# ユーザー名はインストール時に winuser に記録する (linevm で作ったVMは line)
+if [[ -z ${WINPOD_WINUSER:-} ]]; then
+  if [[ -f $WINPOD_HOME/winuser ]]; then WINPOD_WINUSER="$(<"$WINPOD_HOME/winuser")"
+  elif (( WINPOD_LEGACY )); then WINPOD_WINUSER="line"
+  else WINPOD_WINUSER="winpod"; fi
+fi
+WINPASS_FILE="$WINPOD_HOME/winpass"
+if [[ -z "${WINPOD_WINPASS:-}" ]]; then
+  if [[ -f "$WINPASS_FILE" ]]; then
+    WINPOD_WINPASS="$(<"$WINPASS_FILE")"
+  elif [[ -f "$WINPOD_HOME/.installed" ]]; then
+    WINPOD_WINPASS="line"   # 固定パスワードだった旧版で作ったVM
+  fi
+fi
+
+ISO="${WINPOD_ISO:-$WINPOD_HOME/windows11-ja.iso}"
+SEED_ISO="$WINPOD_HOME/seed.iso"          # autounattend.xml を入れた仮想CD
+DISK="$WINPOD_HOME/line-disk.qcow2"
+OVMF_VARS="$WINPOD_HOME/OVMF_VARS.fd"
+TPM_DIR="$WINPOD_HOME/tpm"
+TPM_SOCK="$WINPOD_HOME/tpm/swtpm-sock"
+MON_SOCK="$WINPOD_HOME/qmp-sock"
+PID_FILE="$WINPOD_HOME/qemu.pid"
+LOG_FILE="$WINPOD_HOME/winpod.log"
+INSTALLED_STAMP="$WINPOD_HOME/.installed"
+STATE_FILE="$WINPOD_HOME/suspend.state"   # 一時停止したVMのメモリの中身 (再開すると削除)
+STATE_SIG="$WINPOD_HOME/suspend.sig"       # 一時停止したときの起動引数 (違う引数では再開できない)
+SHARE_DIR="$WINPOD_HOME/share"   # Windowsに \\tsclient\winpod として見せる (シェル更新用)
+
+# ---------------------------------------------------------------------------
+# ユーティリティ
+# ---------------------------------------------------------------------------
+if [[ -t 1 ]]; then
+  C_B=$'\e[1m'; C_G=$'\e[32m'; C_Y=$'\e[33m'; C_R=$'\e[31m'; C_0=$'\e[0m'
+else
+  C_B=""; C_G=""; C_Y=""; C_R=""; C_0=""
+fi
+info() { printf '%s==>%s %s\n' "$C_G$C_B" "$C_0" "$*"; }
+warn() { printf '%s警告:%s %s\n' "$C_Y$C_B" "$C_0" "$*" >&2; }
+die()  { printf '%sエラー:%s %s\n' "$C_R$C_B" "$C_0" "$*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# ファームウェア(OVMF)の場所を探す
+ovmf_code() {
+  local c
+  for c in /usr/share/OVMF/OVMF_CODE_4M.ms.fd /usr/share/OVMF/OVMF_CODE_4M.secboot.fd \
+           /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/edk2/x64/OVMF_CODE.4m.fd \
+           /usr/share/edk2-ovmf/x64/OVMF_CODE.fd; do
+    [[ -f "$c" ]] && { echo "$c"; return; }
+  done
+  die "OVMF (UEFIファームウェア) が見つかりません。'sudo apt install ovmf' を実行してください。"
+}
+# 通常起動用: セキュアブート無しのファームウェア。
+# Windows Update がブートマネージャーを更新すると、OVMFのセキュアブート鍵と合わず
+# 0xc0000001 で起動できなくなる (2026-12 に実際に発生)。インストール後は不要なので外す。
+ovmf_code_nosb() {
+  local c
+  for c in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/edk2/x64/OVMF_CODE.4m.fd; do
+    [[ -f "$c" ]] && { echo "$c"; return; }
+  done
+  ovmf_code
+}
+ovmf_vars_template() {
+  local c
+  for c in /usr/share/OVMF/OVMF_VARS_4M.ms.fd /usr/share/OVMF/OVMF_VARS_4M.fd \
+           /usr/share/edk2/x64/OVMF_VARS.4m.fd /usr/share/edk2-ovmf/x64/OVMF_VARS.fd; do
+    [[ -f "$c" ]] && { echo "$c"; return; }
+  done
+  die "OVMF_VARS が見つかりません。'sudo apt install ovmf' を実行してください。"
+}
+
+require_tools() {
+  local miss=()
+  have qemu-system-x86_64 || miss+=("qemu-system-x86")
+  have qemu-img          || miss+=("qemu-utils")
+  have xorriso           || miss+=("xorriso")
+  have swtpm             || miss+=("swtpm")
+  if [[ ${#miss[@]} -gt 0 ]]; then
+    warn "必要なツールが足りません: ${miss[*]}"
+    warn "  sudo apt install ${miss[*]}"
+    die "上記をインストールしてから再実行してください。"
+  fi
+  [[ -r /dev/kvm && -w /dev/kvm ]] || die "/dev/kvm を使えません。'sudo usermod -aG kvm $USER' 後に再ログインしてください。"
+}
+
+# アプリのウィンドウ表示に使うFreeRDPクライアントを探す
+freerdp_bin() {
+  local c list="xfreerdp3 xfreerdp sdl-freerdp3 sdl-freerdp wlfreerdp3 wlfreerdp"
+  # Waylandのデスクトップでは SDL版(Waylandで直接動く)を優先する。X11版はXWayland経由になり、
+  # GNOMEで「最大化中にバーを引っ張って元に戻す」が効かない等、ウィンドウ操作が一部効かない
+  [[ -n "${WAYLAND_DISPLAY:-}" ]] && list="sdl-freerdp3 sdl-freerdp $list"
+  for c in $list; do
+    have "$c" && { echo "$c"; return 0; }
+  done
+  return 1
+}
+require_freerdp() {
+  freerdp_bin >/dev/null && return 0
+  local pkg=freerdp3-x11; [[ -n ${WAYLAND_DISPLAY:-} ]] && pkg=freerdp-sdl
+  warn "${APP_NAME}のウィンドウ表示に FreeRDP クライアントが必要です。"
+  warn "  Debian/Ubuntu: sudo apt install $pkg"
+  die "$pkg をインストールしてから再実行してください。"
+}
+
+# Windows側でログオン時に動く「LINE専用の常駐スクリプト」(UTF-8 BOM付きで出力)。
+# インストール時に seed CD で渡し、以後は winpod run が共有フォルダに最新版を置いて自動更新させる
+winpod_shell_ps1() {
+  printf '\xEF\xBB\xBF'
+  cat <<'SHELLPS1'
+# winpod: ログオン時に起動し、LINE だけを画面いっぱいに表示し続ける常駐スクリプト。
+# (explorer は通知と通知音のために動かしたまま、タスクバーは自動で隠す)
+# Ubuntu側では FreeRDP のウィンドウ1枚がそのまま LINE の画面になり、移動・サイズ変更・
+# 最大化・最小化はすべて GNOME が行う。Windows側は「画面サイズが変わった」と受け取るだけ。
+$ErrorActionPreference = 'SilentlyContinue'
+$Error.Clear()
+Add-Type @"
+using System; using System.Text; using System.Threading; using System.Runtime.InteropServices; using System.Collections.Generic;
+public static class LvW {
+  public delegate bool EP(IntPtr h, IntPtr l);
+  [StructLayout(LayoutKind.Sequential)] public struct R { public int L, T, Rt, B; }
+  [DllImport("user32.dll")] static extern bool EnumWindows(EP f, IntPtr l);
+  [DllImport("user32.dll")] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern IntPtr GetShellWindow();
+  [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool f);
+  [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+  // 別のウィンドウを前面にする。Windowsは裏のプロセスが勝手に前面を変えるのを禁じているので、
+  // 今の前面ウィンドウの入力に一時的に相乗りしてから切り替える
+  public static string FgName() {
+    uint p; GetWindowThreadProcessId(GetForegroundWindow(), out p);
+    try { return System.Diagnostics.Process.GetProcessById((int)p).ProcessName; } catch { return "?"; }
+  }
+  public static void Activate(IntPtr h) {
+    if (h == IntPtr.Zero) return;
+    uint p; uint ft = GetWindowThreadProcessId(GetForegroundWindow(), out p), me = GetCurrentThreadId();
+    bool att = ft != 0 && ft != me && AttachThreadInput(me, ft, true);
+    SetForegroundWindow(h);
+    if (att) AttachThreadInput(me, ft, false);
+  }
+  // 相手(LINE)が忙しくても待たされないよう非同期版を使う (同期版は応答待ちでこのスクリプトごと止まる)
+  [DllImport("user32.dll", EntryPoint = "ShowWindowAsync")] public static extern bool ShowWindow(IntPtr h, int c);
+  [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int i);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
+  [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
+  // 指定プロセスの、タイトルが title のトップレベルウィンドウ (LINEならメイン画面/ログイン画面)。
+  // title が空なら、タイトルのある見えているウィンドウすべて
+  public static List<IntPtr> FindLine(HashSet<uint> pids, string title) {
+    var r = new List<IntPtr>();
+    EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p);
+      if (pids.Contains(p) && IsWindowVisible(h)) { var sb = new StringBuilder(64); GetWindowText(h, sb, 64);
+        var t = sb.ToString(); if (title == "" ? t != "" : t == title) r.Add(h); }
+      return true; }, IntPtr.Zero);
+    return r;
+  }
+  // 画面(=Ubuntu側のウィンドウ)をほぼ覆っているか。LINEは起動時に前回の大きさへ戻すことがあり、
+  // 最大化フラグが付いたまま小さく表示されるので、フラグではなく実際の大きさで判定する
+  [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
+  [DllImport("user32.dll")] static extern bool SetSysColors(int n, int[] e, int[] c);
+  // デスクトップの背景色 (LINEが画面いっぱいに広がるまでの一瞬に見えるので、LINEの背景と同じ白にする)
+  public static void DesktopColor(int rgb) { SetSysColors(1, new int[] { 1 }, new int[] { rgb }); }
+  // メイン画面: 親(オーナー)を持たず、ツールウィンドウでもない中で一番大きいもの。
+  // スタンプ選択などのポップアップも同じ "LINE" という名前なので、これで区別する
+  public static IntPtr MainWindow(List<IntPtr> wins) {
+    IntPtr best = IntPtr.Zero; long area = -1;
+    foreach (var h in wins) {
+      if (GetWindow(h, 4) != IntPtr.Zero) continue;                     // GW_OWNER
+      if ((GetWindowLong(h, -20) & 0x80) != 0) continue;                 // WS_EX_TOOLWINDOW
+      R r; GetWindowRect(h, out r); long a = (long)(r.Rt - r.L) * (r.B - r.T);
+      if (a > area) { area = a; best = h; }
+    }
+    return best;
+  }
+  public static string Rect(IntPtr h) { R r; GetWindowRect(h, out r); return r.L + "," + r.T + " " + (r.Rt - r.L) + "x" + (r.B - r.T); }
+  public static string Screen() { return GetSystemMetrics(0) + "x" + GetSystemMetrics(1); }
+  [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int a, out R r, int n);
+  [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hh, uint f);
+  // 見た目の枠 (影などの見えない枠を除いた範囲)
+  static R Visible(IntPtr h) { R r; if (DwmGetWindowAttribute(h, 9, out r, 16) != 0) GetWindowRect(h, out r); return r; }
+  [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int a, ref int v, int n);
+  // Windows 11 が付ける角の丸みと1pxの縁取りを消す (そのままだと周りに数pxの隙間が見える)
+  public static void NoFrame(IntPtr h) {
+    int round = 1; DwmSetWindowAttribute(h, 33, ref round, 4);          // DWMWA_WINDOW_CORNER_PREFERENCE = DONOTROUND
+    int none = unchecked((int)0xFFFFFFFE); DwmSetWindowAttribute(h, 34, ref none, 4);  // DWMWA_BORDER_COLOR = NONE
+  }
+  // 目標の位置: 画面ぴったり。サイズ変更用の見えない枠を持つ窓だけ、その分外側へ広げる
+  static R Target(IntPtr h) {
+    int sw = GetSystemMetrics(0), sh = GetSystemMetrics(1);
+    R w; GetWindowRect(h, out w); R v = Visible(h);
+    int dl = Math.Max(0, v.L - w.L), dt = Math.Max(0, v.T - w.T), dr = Math.Max(0, w.Rt - v.Rt), db = Math.Max(0, w.B - v.B);
+    R t; t.L = -dl; t.T = -dt; t.Rt = sw + dr; t.B = sh + db; return t;
+  }
+  public static bool Fills(IntPtr h) {
+    R w; GetWindowRect(h, out w); R t = Target(h);
+    return w.L == t.L && w.T == t.T && w.Rt == t.Rt && w.B == t.B;
+  }
+  // 最大化ではなく、ウィンドウの大きさそのものを画面に合わせる。LINEは最大化状態のまま画面が
+  // 狭くなるとレイアウトを組み直さず右側が切れるが、普通のサイズ変更なら正しく組み直すため
+  public static void FitToScreen(IntPtr h) {
+    R t = Target(h);
+    SetWindowPos(h, IntPtr.Zero, t.L, t.T, t.Rt - t.L, t.B - t.T, 0x0004 | 0x0010 | 0x4000); // NOZORDER|NOACTIVATE|ASYNCWINDOWPOS
+  }
+
+}
+// Linuxの日本語配列と同じく Shift+0 で「~」を入力できるようにする (WINPOD_SHIFT0_TILDE)。
+// Windowsの日本語配列では Shift+0 に文字が無いので、キーを横取りして「^」キー(Shift付きで ~)を送り直す
+public static class LvKey {
+  public delegate IntPtr LLProc(int n, IntPtr w, IntPtr l);
+  [StructLayout(LayoutKind.Sequential)] public struct KBD { public uint vk, scan, flags, time; public IntPtr extra; }
+  [StructLayout(LayoutKind.Sequential)] public struct MSG { public IntPtr hwnd; public uint msg; public IntPtr w, l; public uint time; public int x, y; }
+  [DllImport("user32.dll")] static extern IntPtr SetWindowsHookEx(int id, LLProc p, IntPtr mod, uint tid);
+  [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr h, int n, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] static extern int GetMessage(out MSG m, IntPtr h, uint a, uint b);
+  [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+  [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, IntPtr extra);
+  [DllImport("kernel32.dll")] static extern IntPtr GetModuleHandle(string name);
+  static readonly IntPtr Mark = (IntPtr)0x4C56;   // 自分で送ったキーの目印
+  static LLProc proc = Hook;
+  static bool Down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+  // --- 日本語入力のオン/オフに使う追加のキー (WINPOD_IME_TOGGLE_KEYS で選ぶ) ---
+  //  * lshift-tap: 左Shiftを単独で押して離す (0.25秒以内、他のキーと組み合わせない)
+  //  * ctrl-colon: Ctrl + :
+  [StructLayout(LayoutKind.Sequential)] public struct GTI { public int size, flags; public IntPtr active, focus, capture, menu, move, caret; public int l, t, r, b; }
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, IntPtr p);
+  [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint tid, ref GTI g);
+  [DllImport("imm32.dll")] static extern IntPtr ImmGetDefaultIMEWnd(IntPtr h);
+  [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  public static int TapMs = 250;
+  // winpod の設定で有効にする補正 (keys.conf から読み込む)
+  public static bool Shift0Tilde = false, LShiftTap = false, CtrlColon = false, MozcKeys = false;
+  static bool lshiftClean; static uint lshiftTime;
+  [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, IntPtr l, uint f, uint t, out IntPtr r);
+  // 前面のウィンドウで日本語入力がオンか (相手が忙しくても50msで諦める)
+  static bool ImeOpen() {
+    IntPtr fg = GetForegroundWindow(); if (fg == IntPtr.Zero) return false;
+    var g = new GTI(); g.size = Marshal.SizeOf(typeof(GTI));
+    IntPtr target = GetGUIThreadInfo(GetWindowThreadProcessId(fg, IntPtr.Zero), ref g) && g.focus != IntPtr.Zero ? g.focus : fg;
+    IntPtr ime = ImmGetDefaultIMEWnd(target); if (ime == IntPtr.Zero) return false;
+    IntPtr r; if (SendMessageTimeout(ime, 0x283, (IntPtr)5, IntPtr.Zero, 2, 50, out r) == IntPtr.Zero) return false;
+    return r != IntPtr.Zero;
+  }
+  static void Tap(byte vk) { keybd_event(vk, 0, 0, Mark); keybd_event(vk, 0, 2, Mark); }
+  static void ToggleIme() {
+    ThreadPool.QueueUserWorkItem(_ => {
+      IntPtr fg = GetForegroundWindow(); if (fg == IntPtr.Zero) return;
+      var g = new GTI(); g.size = Marshal.SizeOf(typeof(GTI));
+      IntPtr target = GetGUIThreadInfo(GetWindowThreadProcessId(fg, IntPtr.Zero), ref g) && g.focus != IntPtr.Zero ? g.focus : fg;
+      IntPtr ime = ImmGetDefaultIMEWnd(target); if (ime == IntPtr.Zero) return;
+      IntPtr open = SendMessage(ime, 0x283, (IntPtr)5, IntPtr.Zero);              // WM_IME_CONTROL / IMC_GETOPENSTATUS
+      SendMessage(ime, 0x283, (IntPtr)6, (IntPtr)(open == IntPtr.Zero ? 1 : 0));  // IMC_SETOPENSTATUS
+    });
+  }
+  static IntPtr Hook(int n, IntPtr w, IntPtr l) {
+    if (n >= 0) {
+      var k = (KBD)Marshal.PtrToStructure(l, typeof(KBD));
+      int m = w.ToInt32(); bool keyDown = (m == 0x100 || m == 0x104), keyUp = (m == 0x101 || m == 0x105);
+      // Home/End/PageUp/PageDown/矢印/Insert/Delete が「拡張キー」の印なしで届いたら、印を付けて送り直す。
+      // 印が無いとテンキー側のキー扱いになり、Google日本語入力のキー設定 (例: Ctrl+End = カタカナ変換) が効かない
+      if (k.extra != Mark && (k.flags & 1) == 0 && ((k.vk >= 0x21 && k.vk <= 0x28) || k.vk == 0x2D || k.vk == 0x2E) && (keyDown || keyUp)) {
+        keybd_event((byte)k.vk, (byte)k.scan, 1u | (keyUp ? 2u : 0u), Mark);   // KEYEVENTF_EXTENDEDKEY (|KEYUP)
+        return (IntPtr)1;
+      }
+      if (k.extra != Mark) {
+        if (k.vk == 0xA0 && LShiftTap) {                      // 左Shift
+          if (keyDown && !lshiftClean && !Down(0x11) && !Down(0x12)) { lshiftClean = true; lshiftTime = k.time; }
+          else if (keyUp && lshiftClean) { lshiftClean = false; if (k.time - lshiftTime <= TapMs) ToggleIme(); }
+        } else if (keyDown) {
+          lshiftClean = false;                                // 他のキーと組み合わせた → 普通のShift
+          if (CtrlColon && k.vk == 0xBA && Down(0x11) && !Down(0x12) && !Down(0x10)) { ToggleIme(); return (IntPtr)1; }  // Ctrl + :
+          // Ctrl + . / Ctrl + , (Mozcの設定で カタカナ / 半角英数 に変換)。Windows版ではCtrl付きの記号キーが
+          // 効かないことがあるので、同じ設定で同じ機能の F7 / F10 に置き換える (日本語入力がオンのときだけ)
+          if (MozcKeys && (k.vk == 0xBE || k.vk == 0xBC) && Down(0x11) && !Down(0x12) && !Down(0x10) && ImeOpen()) {
+            byte ctrlL = Down(0xA2) ? (byte)0xA2 : (byte)0, ctrlR = Down(0xA3) ? (byte)0xA3 : (byte)0;
+            if (ctrlL != 0) keybd_event(ctrlL, 0, 2, Mark); if (ctrlR != 0) keybd_event(ctrlR, 0, 2, Mark);   // Ctrlを一旦離す
+            Tap(k.vk == 0xBE ? (byte)0x76 : (byte)0x79);                                                         // F7 / F10
+            if (ctrlL != 0) keybd_event(ctrlL, 0, 0, Mark); if (ctrlR != 0) keybd_event(ctrlR, 0, 0, Mark);   // 押し直す
+            return (IntPtr)1;
+          }
+        }
+      }
+      if (Shift0Tilde && k.extra != Mark && k.vk == 0x30 && Down(0x10) && !Down(0x11) && !Down(0x12)) {
+        if (keyDown) { keybd_event(0xDE, 0x0D, 0, Mark); keybd_event(0xDE, 0x0D, 2, Mark); }
+        return (IntPtr)1;
+      }
+    }
+    return CallNextHookEx(IntPtr.Zero, n, w, l);
+  }
+  public static void Start() {
+    var t = new Thread(() => { SetWindowsHookEx(13, proc, GetModuleHandle(null), 0); MSG m; while (GetMessage(out m, IntPtr.Zero, 0, 0) > 0) { } });
+    t.IsBackground = true; t.Start();
+  }
+}
+"@
+# LINEが「通知が来た」とウィンドウを点滅させたこと(タスクバーのアイコンがオレンジになる合図)を受け取る。
+# Ubuntu側の winpod が、それを見てDockのLINEのアイコンを目立たせる (attention.txt)
+try {
+Add-Type -ReferencedAssemblies System.Windows.Forms @"
+using System; using System.Threading; using System.Runtime.InteropServices; using System.Windows.Forms;
+public class LvFlash : NativeWindow {
+  [DllImport("user32.dll")] static extern bool RegisterShellHookWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern uint RegisterWindowMessage(string s);
+  static uint msg; public static int Count;
+  protected override void WndProc(ref Message m) {
+    // HSHELL_FLASH (0x8006): どれかのウィンドウが FlashWindow で点滅した
+    if (msg != 0 && m.Msg == (int)msg && m.WParam.ToInt64() == 0x8006) Interlocked.Increment(ref Count);
+    base.WndProc(ref m);
+  }
+  public static void Start() {
+    var t = new Thread(() => {
+      var w = new LvFlash(); w.CreateHandle(new CreateParams());
+      msg = RegisterWindowMessage("SHELLHOOK"); RegisterShellHookWindow(w.Handle);
+      Application.Run();
+    });
+    t.IsBackground = true; t.SetApartmentState(ApartmentState.STA); t.Start();
+  }
+}
+"@
+} catch {}
+# 更新前の確認用: 読み込めたかどうかだけ返して終わる
+# 空のファイルや途中で切れたファイルも「エラーなし(終了コード0)」で終わるので、最後まで読めたときだけ印のファイルを作る
+# (終了コードは 0 のまま。古い版の常駐スクリプトは終了コードだけで判断するため)
+# (linevm 時代の常駐スクリプトは LINEVM_VALIDATE で確かめに来る)
+if ($env:WINPOD_VALIDATE -or $env:LINEVM_VALIDATE) {
+  if (([LvW] -as [type]) -and ([LvKey] -as [type])) { Set-Content "$env:TEMP\winpod-validate.ok" 'ok'; Set-Content "$env:TEMP\linevm-validate.ok" 'ok'; exit 0 } else { exit 1 }
+}
+[LvKey]::Start()
+# 動かすアプリ (Ubuntu側の winpod が app.conf に書く。無ければ LINE)
+$appProcs = @('LINE'); $appTitle = 'LINE'; $appFit = 'always'
+$launcher = "$env:LOCALAPPDATA\LINE\bin\LineLauncher.exe"
+$fitted = New-Object 'System.Collections.Generic.HashSet[IntPtr]'
+function Read-App {
+  $f = '\\tsclient\winpod\app.conf'
+  if (-not (Test-Path $f)) { return }
+  foreach ($line in Get-Content $f -Encoding UTF8) {
+    $kv = $line.Split('=', 2); if ($kv.Count -ne 2) { continue }
+    $v = $kv[1].Trim()
+    switch ($kv[0].Trim()) {
+      'process'  { if ($v) { $script:appProcs = @($v.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ }) } }
+      'title'    { $script:appTitle = $v }
+      'launcher' { if ($v) { $script:launcher = [Environment]::ExpandEnvironmentVariables($v) } }
+      'fit'      { if ($v -in 'always', 'once', 'off') { $script:appFit = $v } }
+    }
+  }
+}
+$self = $PSCommandPath
+$ver = (Get-FileHash $self).Hash.Substring(0, 8)
+$update = '\\tsclient\winpod\winpod-shell.ps1'   # winpod run が最新版を置く共有フォルダ
+$lastStart = [datetime]::MinValue
+$badHash = ''
+$framed = [IntPtr]::Zero
+$fitKey = ''; $fitTries = 0
+function Start-Line {
+  # 起動中のLINEに対して実行すると、隠れているウィンドウが前に出てくる
+  if (((Get-Date) - $script:lastStart).TotalSeconds -lt 8) { return }
+  $script:lastStart = Get-Date
+  if (Test-Path $launcher) { Start-Process $launcher }
+}
+function Update-Self {
+  # Ubuntu側(winpod)に新しい版があれば入れ替えて、自分を起動し直す (サインアウト不要で更新できる)
+  if (-not (Test-Path $update)) { return }
+  $nh = (Get-FileHash $update).Hash
+  if ($nh -eq (Get-FileHash $self).Hash -or $nh -eq $script:badHash) { return }
+  # 新しい版を一度試しに読み込ませ、エラーがあれば入れ替えない (壊れた版で更新が止まるのを防ぐ)
+  $tmp = "$env:TEMP\winpod-shell-new.ps1"
+  Copy-Item $update $tmp -Force
+  $ok = "$env:TEMP\winpod-validate.ok"
+  Remove-Item $ok -Force
+  $env:WINPOD_VALIDATE = '1'
+  $p = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $tmp -WindowStyle Hidden -Wait -PassThru
+  Remove-Item Env:\WINPOD_VALIDATE
+  if ($p.ExitCode -ne 0 -or -not (Test-Path $ok)) { $script:badHash = $nh; return }
+  Copy-Item $tmp $self -Force
+  Start-Process powershell.exe -ArgumentList '-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', $self
+  exit
+}
+# winpod から頼まれた一度きりの作業 (例: winpod google-ime) を実行する。
+# 共有フォルダの tasks\*.ps1 を、内容ごとに1回だけ、別プロセスで実行する
+$taskDir = '\\tsclient\winpod\tasks'
+$doneFile = "$env:USERPROFILE\winpod-tasks-done.txt"
+$taskInfo = 'never'
+$taskProcs = @()
+function Run-Tasks {
+  $script:taskInfo = 'run ' + (Get-Date -Format 'HH:mm:ss')
+  if (-not (Test-Path $taskDir)) { $script:taskInfo += ' nodir'; return }
+  $done = @(Get-Content $doneFile)
+  $files = @(Get-ChildItem $taskDir -Filter *.ps1 | Sort-Object Name)
+  $script:taskInfo += ' files=' + $files.Count + ' done=' + $done.Count
+  $files | ForEach-Object {
+    $id = $_.Name + ':' + (Get-FileHash $_.FullName).Hash
+    if ($done -notcontains $id) {
+      Add-Content $doneFile $id
+      $tmp = Join-Path $env:TEMP ('winpod-task-' + $_.Name)
+      Copy-Item $_.FullName $tmp -Force
+      $err = Join-Path $env:TEMP ('winpod-task-' + $_.BaseName + '.err')
+      $pr = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $tmp -WindowStyle Hidden -PassThru -RedirectStandardError $err
+      $script:taskProcs += ,@($_.Name, $pr, $err)
+      $script:taskInfo += ' started:' + $_.Name
+    }
+  }
+}
+# キー操作の補正の設定 (winpod run が共有フォルダに keys.conf を置く)
+function Read-Keys {
+  $f = '\\tsclient\winpod\keys.conf'
+  if (-not (Test-Path $f)) { return }
+  foreach ($line in Get-Content $f) {
+    $kv = $line.Split('=', 2); if ($kv.Count -ne 2) { continue }
+    $on = ($kv[1].Trim() -eq 'on')
+    switch ($kv[0].Trim()) {
+      'shift0_tilde' { [LvKey]::Shift0Tilde = $on }
+      'lshift_tap'   { [LvKey]::LShiftTap = $on }
+      'ctrl_colon'   { [LvKey]::CtrlColon = $on }
+      'mozc_keys'    { [LvKey]::MozcKeys = $on }
+    }
+  }
+}
+# Ubuntu側でLINEのウィンドウから離れている間は、Windowsの中でもLINEを前面から外す。
+# Windowsの中ではLINEが唯一の窓でずっと前面にあるため、LINEが「見られている」と思って通知音を鳴らさないため。
+# (Ubuntu側の winpod が、FreeRDPのウィンドウのフォーカスを focus.txt に 1/0 で書く)
+$focus = '1'; $lastFg = [IntPtr]::Zero; $focusSince = Get-Date; $awayRetry = [datetime]::MinValue
+function Sync-Focus($main) {
+  $f = Get-Content '\\tsclient\winpod\focus.txt' -TotalCount 1
+  if (-not $f) { return }
+  if ($f -eq $script:focus) {
+    # 離れて3秒以上たってもLINEが前面のまま(切り替えが効かなかった)なら、10秒に1回だけやり直す
+    if ($f -eq '0' -and ((Get-Date) - $script:focusSince).TotalSeconds -gt 3 -and
+        ((Get-Date) - $script:awayRetry).TotalSeconds -gt 10 -and [LvW]::FgName() -eq $appProcs[0]) {
+      $script:awayRetry = Get-Date; [LvW]::Activate([LvW]::GetShellWindow())
+    }
+    return
+  }
+  $script:focus = $f; $script:focusSince = Get-Date
+  if ($f -eq '0') {
+    $script:lastFg = [LvW]::GetForegroundWindow()
+    [LvW]::Activate([LvW]::GetShellWindow())                          # デスクトップを前面に (LINEの後ろにあるので見た目は変わらない)
+  } else {
+    $h = $script:lastFg
+    if ($h -eq [IntPtr]::Zero -or -not [LvW]::IsWindowVisible($h) -or $h -eq [LvW]::GetShellWindow()) { $h = $main }
+    if ($h) { [LvW]::Activate($h) }                                               # 戻ってきたら、離れる前のLINEの窓を前面に
+  }
+}
+$flashSeen = 0
+if ([LvFlash] -as [type]) { [LvFlash]::Start() }
+Update-Self
+Read-App
+Read-Keys
+[LvW]::DesktopColor(0xFFFFFF)
+reg.exe add 'HKCU\Control Panel\Colors' /v Background /t REG_SZ /d '255 255 255' /f | Out-Null
+Start-Line
+$n = 0
+while ($true) {
+  $pids = New-Object 'System.Collections.Generic.HashSet[uint32]'
+  Get-Process -Name $appProcs | ForEach-Object { [void]$pids.Add([uint32]$_.Id) }
+  if ($pids.Count -eq 0) { Start-Line }
+  else {
+    $wins = [LvW]::FindLine($pids, $appTitle)
+    if ($wins.Count -eq 0) {
+      # 閉じるボタンでLINEがトレイに隠れた状態 (トレイは無いので) → 再表示
+      Start-Line
+    } else {
+      $h = [LvW]::MainWindow($wins)                                  # メイン画面だけを扱う
+      if ($h -ne [IntPtr]::Zero) {
+        if ([LvW]::IsIconic($h)) { [void][LvW]::ShowWindow($h, 9) }    # 最小化されたら戻す
+        $style = [LvW]::GetWindowLong($h, -16)
+        if ($h -ne $script:framed) { [LvW]::NoFrame($h); $script:framed = $h }   # 角の丸み・縁取りを消す (窓ごとに1回)
+        # 画面に合わせる: always=いつも / once=窓が出たときに1回だけ (後は自分で動かせる) / off=合わせない
+        $doFit = ($appFit -eq 'always') -or ($appFit -eq 'once' -and -not $fitted.Contains($h))
+        if ($doFit -and ($style -band 0x00040000)) {                  # サイズ変更できる窓だけ (ログイン画面は除く)
+          if ([LvW]::IsZoomed($h)) { [void][LvW]::ShowWindow($h, 9); Start-Sleep -Milliseconds 150 }  # 最大化は解除
+          if (-not [LvW]::Fills($h)) {                                # 画面ぴったりの大きさにする
+            # LINEがその大きさを受け付けない場合に延々とやり直さないよう、同じ画面サイズでは数回まで
+            $key = [LvW]::Screen()
+            if ($key -ne $script:fitKey) { $script:fitKey = $key; $script:fitTries = 0 }
+            if ($script:fitTries++ -lt 8) {
+              # LINEは前面にいない間に大きさを変えられると描き直さず、小さいまま映る。
+              # Ubuntu側で別のウィンドウを使っていて前面から外している間でも、合わせる間だけ前面に出す
+              $away = ([LvW]::GetForegroundWindow() -ne $h)
+              if ($away) { [LvW]::Activate($h); Start-Sleep -Milliseconds 100 }
+              [LvW]::FitToScreen($h)
+              if ($away -and $script:focus -eq '0') { Start-Sleep -Milliseconds 300; [LvW]::Activate([LvW]::GetShellWindow()) }
+            }
+          } else { $script:fitTries = 0; [void]$fitted.Add($h) }
+        }
+      }
+    }
+  }
+  $n++
+  Sync-Focus $h
+  if (([LvFlash] -as [type]) -and [LvFlash]::Count -ne $flashSeen) {
+    $flashSeen = [LvFlash]::Count
+    Set-Content '\\tsclient\winpod\attention.txt' ([DateTime]::Now.Ticks)
+  }
+  if (($n % 40) -eq 0) { Update-Self; Run-Tasks; Read-App; Read-Keys }
+  if (($n % 12) -eq 0 -and (Test-Path '\\tsclient\winpod')) {
+    # 状態をUbuntu側に書き出す (winpod の不具合調査用。画面とLINEの大きさだけ)
+    $st = @("time " + (Get-Date -Format 'HH:mm:ss'), "screen " + [LvW]::Screen(), "ver " + $ver, "tasks " + $taskInfo, ("keys tilde={0} lshift={1} colon={2} mozc={3}" -f [LvKey]::Shift0Tilde, [LvKey]::LShiftTap, [LvKey]::CtrlColon, [LvKey]::MozcKeys), ("flash=" + [bool]([LvFlash] -as [type]) + " focus=" + $focus + " fg=" + [LvW]::FgName()))
+    foreach ($tp in $taskProcs) {
+      $e = (Get-Content $tp[2] -Raw -ErrorAction SilentlyContinue); if ($e) { $e = $e.Substring(0, [Math]::Min(300, $e.Length)) -replace "\s+", ' ' }
+      $st += "task " + $tp[0] + " exited=" + $tp[1].HasExited + " code=" + $tp[1].ExitCode + " err=" + $e
+    }
+    if ($wins) { foreach ($h in $wins) { $st += "line rect=" + [LvW]::Rect($h) + " zoomed=" + [LvW]::IsZoomed($h) + " fills=" + [LvW]::Fills($h) } }
+    $st | Set-Content '\\tsclient\winpod\status.txt'
+  }
+  Start-Sleep -Milliseconds 250   # 画面サイズが変わったらすぐLINEを合わせる (周りのデスクトップが見える時間を短く)
+}
+SHELLPS1
+}
+
+# VM内アカウントのパスワードを用意する (未作成ならランダムに作って保存)
+ensure_winpass() {
+  [[ -n "${WINPOD_WINPASS:-}" ]] && return 0
+  mkdir -p "$WINPOD_HOME"; chmod 700 "$WINPOD_HOME"
+  WINPOD_WINPASS="$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24 || true)"
+  ( umask 077; printf '%s' "$WINPOD_WINPASS" >"$WINPASS_FILE" )
+}
+
+# ---------------------------------------------------------------------------
+# 無人インストール設定 (autounattend.xml) と LINE導入スクリプトを含む seed CD を作る
+# ---------------------------------------------------------------------------
+write_seed() {
+  local dir="$WINPOD_HOME/seed"
+  mkdir -p "$WINPOD_HOME"; printf '%s' "$WINPOD_WINUSER" >"$WINPOD_HOME/winuser"
+  rm -rf "$dir"; mkdir -p "$dir"; chmod 700 "$dir"
+  ensure_winpass
+
+  # --- 初回ログオン時に LINE を入れるスクリプト ---
+  cat >"$dir/setup-line.ps1" <<PS1
+# アプリ ($APP_NAME) を無人で導入し、Windowsを設定する (VM内のWindowsで実行される)
+Start-Transcript -Path C:\winpod-setup.log -Force
+\$ErrorActionPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+\$url = '$APP_INSTALLER_URL'
+# .msi は msiexec で、それ以外(.exe)はそのまま実行する。URLが空なら(Windowsに最初から入っているアプリ)何もしない
+\$ext = if (\$url -match '\\.msi(\$|\\?)') { '.msi' } else { '.exe' }
+\$out = "\$env:TEMP\winpod-app-installer\$ext"
+if (\$url) {
+  for (\$i=0; \$i -lt 5 -and -not (Test-Path \$out); \$i++) {
+    try { Invoke-WebRequest -Uri \$url -OutFile \$out -UseBasicParsing } catch { Start-Sleep 5 }
+  }
+}
+if (Test-Path \$out) {
+  # プロファイルの引数 (APP_INSTALLER_ARGS) で無人インストールを試みる
+  \$a = '$APP_INSTALLER_ARGS'
+  if (\$ext -eq '.msi') { Start-Process msiexec.exe -ArgumentList ('/i "' + \$out + '" ' + \$a) -Wait }
+  elseif (\$a) { Start-Process -FilePath \$out -ArgumentList \$a -Wait } else { Start-Process -FilePath \$out -Wait }
+  Start-Sleep 20
+}
+# アプリはスタートアップには登録しない。RDP接続後に常駐スクリプト(winpod-shell.ps1)が起動する。
+# ログオン直後に起動すると、RDPのマイク/スピーカー(接続ごとに作られる)が用意される前に
+# LINEが音声デバイスを掴んでしまい、通話でこちらの声が届かなくなるため
+\$launcher = [Environment]::ExpandEnvironmentVariables('$APP_LAUNCHER')
+if (-not (Test-Path \$launcher)) {
+  # 無人インストールに失敗した場合、インストーラをデスクトップに置いて手動導入できるようにする
+  Copy-Item \$out "\$env:USERPROFILE\Desktop\\${APP_NAME}インストーラ\$ext" -Force
+  \$launcher = \$out
+}
+
+# --- リモート接続(RDP)を有効化: Windowsの画面(=アプリのウィンドウ)をLinuxに出すため ---
+# 値の型を確実にするため reg.exe で書く (Set-ItemProperty は型を省くと文字列で作り、無視されることがある)
+\$tsk = 'HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server'
+reg add "\$tsk" /v fDenyTSConnections /t REG_DWORD /d 0 /f
+# NLA(CredSSP)を無効化: ローカルVM内なのでFreeRDPからの接続を簡単にする
+reg add "\$tsk\WinStations\RDP-Tcp" /v UserAuthentication /t REG_DWORD /d 0 /f
+# ファイアウォールでRDPを許可。グループの表示名は言語で変わる(日本語版は「リモート デスクトップ」)ので、
+# 言語に依存しない内部ID(@FirewallAPI.dll,-28752)で有効化し、念のため3389番を直接許可する規則も作る
+Get-NetFirewallRule -Group '@FirewallAPI.dll,-28752' -ErrorAction SilentlyContinue | Enable-NetFirewallRule
+New-NetFirewallRule -Name winpod-rdp-tcp -DisplayName 'winpod RDP (TCP 3389)' -Direction Inbound -Protocol TCP -LocalPort 3389 -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null
+Get-NetFirewallRule -Name winpod-rdp-tcp | Select-Object Name,Enabled | Out-String
+# RemoteApp(アプリ単体表示)も許可しておく (トラブル時にアプリだけを開いて直すのに使える)。
+# クライアント版Windowsでは許可リスト無効化とポリシーの両方が要る
+\$al = 'HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Terminal Server\TSAppAllowList'
+reg add "\$al" /v fDisabledAllowList /t REG_DWORD /d 1 /f
+reg add 'HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' /v fAllowUnlistedRemotePrograms /t REG_DWORD /d 1 /f
+reg add "\$al\Applications\\$WINPOD_APP" /v Name /t REG_SZ /d "$APP_NAME" /f
+reg add "\$al\Applications\\$WINPOD_APP" /v Path /t REG_SZ /d "\$launcher" /f
+reg add "\$al\Applications\\$WINPOD_APP" /v VPath /t REG_SZ /d "\$launcher" /f
+reg add "\$al\Applications\\$WINPOD_APP" /v CommandLineSetting /t REG_DWORD /d 1 /f
+reg add "\$al\Applications\\$WINPOD_APP" /v ShowInTSWA /t REG_DWORD /d 1 /f
+# --- 通話用: 音声の入出力のリダイレクトをポリシーで明示的に許可 ---
+\$pol = 'HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+reg add "\$pol" /v fDisableAudioCapture /t REG_DWORD /d 0 /f
+reg add "\$pol" /v fDisableCam /t REG_DWORD /d 0 /f
+# アプリ(デスクトップアプリ含む)のマイク使用を許可
+\$cam = 'SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone'
+reg add "HKLM\\\$cam" /v Value /t REG_SZ /d Allow /f
+reg add "HKCU\\\$cam" /v Value /t REG_SZ /d Allow /f
+reg add "HKCU\\\$cam\NonPackaged" /v Value /t REG_SZ /d Allow /f
+# パッケージアプリとしても登録されるアプリ (LINE など。APP_APPX) は、パッケージ用の許可も出す (無いとマイクが使えない)
+foreach (\$pkg in \$(if ('$APP_APPX') { Get-AppxPackage '$APP_APPX' | Select-Object -ExpandProperty PackageFamilyName })) {
+  reg add "HKCU\\\$cam\\\$pkg" /v Value /t REG_SZ /d Allow /f
+  reg add "HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam\\\$pkg" /v Value /t REG_SZ /d Allow /f
+}
+
+# --- 軽量化: 画質より軽さ優先 ---
+# 視覚効果を「パフォーマンス優先」に
+reg add 'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects' /v VisualFXSetting /t REG_DWORD /d 2 /f
+reg add 'HKCU\Control Panel\Desktop\WindowMetrics' /v MinAnimate /t REG_SZ /d 0 /f
+reg add 'HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' /v EnableTransparency /t REG_DWORD /d 0 /f
+# 以前のバージョンの Microsoft IME を使う: 新IMEの候補ウィンドウ(TextInputHost)は
+# リモート接続では黒い窓のまま描画されず、入力を奪って固まったように見えるため
+reg add 'HKCU\Software\Microsoft\Input\TSF\Tsf3Override\{03b5835f-f03c-411b-9ce2-aa23e1171e36}' /v NoTsf3Override2 /t REG_DWORD /d 1 /f
+# --- LINE専用の画面: ログオン時に winpod-shell.ps1 を起動し、LINEだけを画面いっぱいに出し続ける ---
+# explorer はシェルのまま残す (LINEの通知と通知音はWindowsの通知の仕組み=explorer が出すため)。
+# タスクバーは自動で隠し、デスクトップのアイコンも隠す (Ubuntu側では LINE だけのウィンドウ1枚に見える)
+Copy-Item (Join-Path \$PSScriptRoot 'winpod-shell.ps1') "\$env:USERPROFILE\winpod-shell.ps1" -Force
+reg add 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run' /v winpod /t REG_SZ /d "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \$env:USERPROFILE\winpod-shell.ps1" /f
+reg add 'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' /v HideIcons /t REG_DWORD /d 1 /f
+\$sr = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3'
+\$v = (Get-ItemProperty \$sr -Name Settings -ErrorAction SilentlyContinue).Settings
+if (\$v) { \$v[8] = 3; Set-ItemProperty \$sr -Name Settings -Value \$v }
+# 時刻合わせ(一時停止からの再開用)と軽量化 (winpod tune と同じ内容)
+& (Join-Path \$PSScriptRoot 'tune-admin.ps1') "C:\winpod-tune.log" '$WINPOD_WIN_PAGEFILE'
+# 電源プランを高パフォーマンスに
+powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c
+# 裏で動き続ける処理を止める (検索インデックス、プリフェッチ)
+Stop-Service WSearch -Force -ErrorAction SilentlyContinue
+Set-Service WSearch -StartupType Disabled -ErrorAction SilentlyContinue
+Stop-Service SysMain -Force -ErrorAction SilentlyContinue
+Set-Service SysMain -StartupType Disabled -ErrorAction SilentlyContinue
+
+# 確認用に記録
+reg query "\$al" /s
+reg query 'HKLM\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+# 評価版ライセンスの状態を記録 (期限切れ表示の確認用)
+cscript //nologo C:\Windows\System32\slmgr.vbs /dli
+cscript //nologo C:\Windows\System32\slmgr.vbs /xpr
+# 以後の起動はRDP側でセッションを作るので、コンソールの自動ログオンは止める(セッション競合回避)
+\$wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+Set-ItemProperty \$wl -Name AutoAdminLogon -Value 0 -ErrorAction SilentlyContinue
+Remove-ItemProperty \$wl -Name DefaultPassword -ErrorAction SilentlyContinue
+Remove-ItemProperty \$wl -Name AutoLogonCount -ErrorAction SilentlyContinue
+# 設定完了の目印
+New-Item -ItemType File -Path "\$env:USERPROFILE\.line-ready" -Force | Out-Null
+Get-Item \$launcher -ErrorAction SilentlyContinue | Out-String
+Stop-Transcript
+PS1
+
+  # --- LINE専用の常駐スクリプト ---
+  winpod_shell_ps1 >"$dir/winpod-shell.ps1"
+  { printf '\xEF\xBB\xBF'; windows_tuning_ps1; } >"$dir/tune-admin.ps1"
+
+  # Windows PowerShell 5.1 は BOM 無しの .ps1 を Shift_JIS として読むので、UTF-8 の BOM を付ける
+  local f; for f in setup-line.ps1; do
+    { printf '\xEF\xBB\xBF'; cat "$dir/$f"; } >"$dir/$f.tmp" && mv "$dir/$f.tmp" "$dir/$f"
+  done
+
+  # --- autounattend.xml ---
+  # 日本語キーボード + Microsoft IME (日本語版Windowsに標準で入っている)
+  # 入力方式: 日本語なら Microsoft IME、それ以外はその言語の既定
+  local ime="$WINPOD_LANG" tz; tz="$(windows_timezone)"
+  [[ $WINPOD_LANG == ja* ]] && ime="0411:{03B5835F-F03C-411B-9CE2-AA23E1171E36}{A76C93D9-5523-4E90-AAFA-4DB112F9AC76}"
+  local image_key="/IMAGE/INDEX" image_val="1" pk_xml=""
+  if [[ -n "$WINPOD_IMAGE_NAME" ]]; then image_key="/IMAGE/NAME"; image_val="$WINPOD_IMAGE_NAME"; fi
+  if [[ -n "$WINPOD_PRODUCT_KEY" ]]; then
+    pk_xml="        <ProductKey><Key>$WINPOD_PRODUCT_KEY</Key><WillShowUI>OnError</WillShowUI></ProductKey>"
+  fi
+  cat >"$dir/autounattend.xml" <<XML
+<?xml version="1.0" encoding="utf-8"?>
+<unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+  <settings pass="windowsPE">
+    <component name="Microsoft-Windows-International-Core-WinPE" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <SetupUILanguage><UILanguage>$WINPOD_LANG</UILanguage></SetupUILanguage>
+      <InputLocale>$ime</InputLocale>
+      <SystemLocale>$WINPOD_LANG</SystemLocale>
+      <UILanguage>$WINPOD_LANG</UILanguage>
+      <UserLocale>$WINPOD_LANG</UserLocale>
+    </component>
+    <component name="Microsoft-Windows-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <RunSynchronous>
+        <RunSynchronousCommand wcm:action="add"><Order>1</Order><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassTPMCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add"><Order>2</Order><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassSecureBootCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add"><Order>3</Order><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassRAMCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add"><Order>4</Order><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassCPUCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add"><Order>5</Order><Path>reg add HKLM\SYSTEM\Setup\LabConfig /v BypassStorageCheck /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+      </RunSynchronous>
+      <DiskConfiguration>
+        <Disk wcm:action="add">
+          <DiskID>0</DiskID>
+          <WillWipeDisk>true</WillWipeDisk>
+          <CreatePartitions>
+            <CreatePartition wcm:action="add"><Order>1</Order><Type>EFI</Type><Size>300</Size></CreatePartition>
+            <CreatePartition wcm:action="add"><Order>2</Order><Type>MSR</Type><Size>16</Size></CreatePartition>
+            <CreatePartition wcm:action="add"><Order>3</Order><Type>Primary</Type><Extend>true</Extend></CreatePartition>
+          </CreatePartitions>
+          <ModifyPartitions>
+            <ModifyPartition wcm:action="add"><Order>1</Order><PartitionID>1</PartitionID><Format>FAT32</Format><Label>System</Label></ModifyPartition>
+            <ModifyPartition wcm:action="add"><Order>2</Order><PartitionID>2</PartitionID></ModifyPartition>
+            <ModifyPartition wcm:action="add"><Order>3</Order><PartitionID>3</PartitionID><Format>NTFS</Format><Label>Windows</Label><Letter>C</Letter></ModifyPartition>
+          </ModifyPartitions>
+        </Disk>
+      </DiskConfiguration>
+      <ImageInstall>
+        <OSImage>
+          <InstallFrom><MetaData wcm:action="add"><Key>$image_key</Key><Value>$image_val</Value></MetaData></InstallFrom>
+          <InstallTo><DiskID>0</DiskID><PartitionID>3</PartitionID></InstallTo>
+        </OSImage>
+      </ImageInstall>
+      <UserData>
+$pk_xml
+        <AcceptEula>true</AcceptEula>
+        <FullName>$WINPOD_WINUSER</FullName>
+        <Organization>winpod</Organization>
+      </UserData>
+    </component>
+  </settings>
+
+  <settings pass="specialize">
+    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <ComputerName>WINPOD-PC</ComputerName>
+      <TimeZone>$tz</TimeZone>
+    </component>
+    <component name="Microsoft-Windows-Deployment" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <RunSynchronous>
+        <RunSynchronousCommand wcm:action="add"><Order>1</Order><Path>reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE /v BypassNRO /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+        <!-- 24H2 は TPM があるとディスクを自動で BitLocker 暗号化する。VMでは不要で遅くなるだけなので止める -->
+        <RunSynchronousCommand wcm:action="add"><Order>2</Order><Path>reg add HKLM\SYSTEM\CurrentControlSet\Control\BitLocker /v PreventDeviceEncryption /t REG_DWORD /d 1 /f</Path></RunSynchronousCommand>
+      </RunSynchronous>
+    </component>
+  </settings>
+
+  <settings pass="oobeSystem">
+    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <OOBE>
+        <HideEULAPage>true</HideEULAPage>
+        <HideLocalAccountScreen>true</HideLocalAccountScreen>
+        <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
+        <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>
+        <ProtectYourPC>3</ProtectYourPC>
+        <SkipMachineOOBE>true</SkipMachineOOBE>
+        <SkipUserOOBE>true</SkipUserOOBE>
+      </OOBE>
+      <UserAccounts>
+        <LocalAccounts>
+          <LocalAccount wcm:action="add">
+            <Name>$WINPOD_WINUSER</Name>
+            <DisplayName>$WINPOD_WINUSER</DisplayName>
+            <Group>Administrators</Group>
+            <Password><Value>$WINPOD_WINPASS</Value><PlainText>true</PlainText></Password>
+          </LocalAccount>
+        </LocalAccounts>
+      </UserAccounts>
+      <AutoLogon>
+        <Enabled>true</Enabled>
+        <Username>$WINPOD_WINUSER</Username>
+        <Password><Value>$WINPOD_WINPASS</Value><PlainText>true</PlainText></Password>
+        <LogonCount>5</LogonCount>
+      </AutoLogon>
+      <FirstLogonCommands>
+        <SynchronousCommand wcm:action="add">
+          <Order>1</Order>
+          <CommandLine>cmd /c for %i in (D E F G H I) do if exist %i:\setup-line.ps1 powershell -NoProfile -ExecutionPolicy Bypass -File %i:\setup-line.ps1</CommandLine>
+          <Description>Install LINE</Description>
+        </SynchronousCommand>
+      </FirstLogonCommands>
+    </component>
+    <!-- 地域・入力の設定は International-Core に書く (Shell-Setup に書くとセットアップが失敗する) -->
+    <component name="Microsoft-Windows-International-Core" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <InputLocale>$ime</InputLocale>
+      <SystemLocale>$WINPOD_LANG</SystemLocale>
+      <UILanguage>$WINPOD_LANG</UILanguage>
+      <UserLocale>$WINPOD_LANG</UserLocale>
+    </component>
+  </settings>
+</unattend>
+XML
+
+  info "無人インストール用の seed CD を作成しています..."
+  xorriso -as mkisofs -quiet -J -r -V UNATTEND -o "$SEED_ISO" "$dir" 2>>"$LOG_FILE" \
+    || die "seed CD の作成に失敗しました。"
+  chmod 600 "$SEED_ISO"   # パスワード入りの設定を含むので本人だけが読めるようにする
+}
+
+# ---------------------------------------------------------------------------
+# QEMU 起動引数の組み立て
+# ---------------------------------------------------------------------------
+# swtpm (仮想TPM) を止める。AppArmorで保護されていて kill が効かないので、制御ソケット経由で終了させる
+stop_swtpm() {
+  [[ -S "$TPM_SOCK" ]] && swtpm_ioctl --unix "$TPM_SOCK" -s >/dev/null 2>&1 || true
+  local i; for i in $(seq 1 20); do pgrep -f "[s]wtpm socket.*$TPM_DIR" >/dev/null || return 0; sleep 0.5; done
+  return 1
+}
+
+start_swtpm() {
+  stop_swtpm || die "前回の仮想TPM(swtpm)が終了しません。PCを再起動してから再実行してください。"
+  mkdir -p "$TPM_DIR"
+  # --terminate: QEMUが切断したら swtpm も自動で終了する (残骸を残さない)
+  swtpm socket --tpmstate dir="$TPM_DIR" --ctrl type=unixio,path="$TPM_SOCK" \
+    --tpm2 --flags startup-clear --terminate -d 2>>"$LOG_FILE" || die "swtpm の起動に失敗しました。"
+}
+
+# $1=install → Windows ISO+seedを接続しGTK画面付きで起動 (進行確認用)
+# $1=run     → 画面なし(ヘッドレス)。RDPでLINEのウィンドウだけ出すため
+build_qemu() {
+  local mode="$1"
+  # RDPをホストの 127.0.0.1:$WINPOD_RDP_PORT へ転送 (ゲストの3389)
+  local netuser="user,id=n0,hostfwd=tcp:127.0.0.1:${WINPOD_RDP_PORT}-:3389"
+  local -a args=(
+    -name "LINE (Windows VM)"
+    -machine q35,smm=on,hpet=off -accel kvm -m "$WINPOD_RAM"
+    # Hyper-V互換の最適化 (hv_*): これが無いとKVM上のWindowsはタイマー/割り込みが重く、入力が遅れる
+    -cpu host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_vpindex,hv_runtime,hv_time,hv_synic,hv_stimer,hv_frequencies,hv_tlbflush,hv_ipi,hv_reset
+    -smp "$WINPOD_CPUS",sockets=1,cores="$WINPOD_CPUS",threads=1
+    -global kvm-pit.lost_tick_policy=discard
+    -global driver=cfi.pflash01,property=secure,value=on
+    -drive if=pflash,format=raw,unit=0,readonly=on,file="$([[ $mode == install ]] && ovmf_code || ovmf_code_nosb)"
+    -drive if=pflash,format=raw,unit=1,file="$OVMF_VARS"
+    -chardev socket,id=chrtpm,path="$TPM_SOCK"
+    -tpmdev emulator,id=tpm0,chardev=chrtpm
+    -device tpm-crb,tpmdev=tpm0
+    -rtc base=localtime
+    -device ich9-ahci,id=sata
+    -drive if=none,id=hdd,file="$DISK",format=qcow2,cache=writeback,discard=unmap
+    -device ide-hd,drive=hdd,bus=sata.0
+    -netdev "$netuser" -device e1000e,netdev=n0
+    -qmp "unix:$MON_SOCK,server=on,wait=off"
+    -pidfile "$PID_FILE"
+  )
+  if [[ "$mode" == install ]]; then
+    args+=( -vga std -display gtk,zoom-to-fit=on
+      -device qemu-xhci -device usb-tablet
+      -boot order=d
+      -drive if=none,id=win,file="$ISO",media=cdrom
+      -device ide-cd,drive=win,bus=sata.1
+      -drive if=none,id=seed,file="$SEED_ISO",media=cdrom
+      -device ide-cd,drive=seed,bus=sata.2
+    )
+  else
+    # ヘッドレス。音声・マイク・IMEはRDP経由でホスト(Ubuntu)側を使うのでVMに音源は付けない
+    args+=( -display none -vga std -boot order=c )
+  fi
+  printf '%s\0' "${args[@]}"
+}
+
+# QMP (QEMUの制御ソケット) にコマンドを送る
+qmp() {
+  [[ -S "$MON_SOCK" ]] || return 1
+  { printf '{"execute":"qmp_capabilities"}\n'; printf '%s\n' "$@"; sleep 0.5; } \
+    | timeout 5 socat - "UNIX-CONNECT:$MON_SOCK" 2>/dev/null
+}
+
+# Windows側でRDPが本当に応答しているか (X.224接続要求を送り、応答を確認)。
+# QEMUのポート転送はゲストに何も無くてもTCP接続だけは受けてしまうので、接続できただけでは判定しない
+rdp_alive() {
+  timeout 5 bash -c '
+    exec 3<>/dev/tcp/127.0.0.1/'"$WINPOD_RDP_PORT"' || exit 1
+    printf "\x03\x00\x00\x13\x0e\xe0\x00\x00\x00\x00\x00\x01\x00\x08\x00\x03\x00\x00\x00" >&3
+    [[ "$(head -c 2 <&3 | od -An -tx1 | tr -d " \n")" == "0300" ]]
+  ' 2>/dev/null
+}
+
+# RDPが応答するまで待つ ($1=秒)
+wait_rdp() {
+  local i
+  for i in $(seq 1 "${1:-180}"); do
+    vm_running || return 1
+    rdp_alive && return 0
+    sleep 2
+  done
+  return 1
+}
+
+# FreeRDPの共通オプション。方針: 同じPC内の接続なので通信量は気にせず、CPUと遅延を最小にする。画質は問わない。
+#  - 描画: GFX(既定のコーデック選択)。実測ではGFX/RFX/progressive/旧方式16bit/32bitでCPU差は誤差の範囲。
+#          旧方式(-gfx)だとLINEのウィンドウ(半透明の影付き)が正しく表示されないことがあるためGFXを使う
+#  - 見た目の効果 (壁紙/テーマ/アニメ/ドラッグ表示/デスクトップ合成/文字スムージング) は全部オフ
+#  - 一括圧縮オフ (-compression): ループバックなので圧縮計算は無駄
+#  - /network:<種類> は指定しない (このWindowsではどの値でも接続が切れた)
+#  - 音声: スピーカー/マイクとも無圧縮PCM (format:1)。圧縮の計算が無く遅延も最小。マイクは通話用
+#  - キーボード: 日本語106/109配列 (type 7 / subtype 2) のスキャンコードで送る。日本語入力はWindows側の
+#                Microsoft IME (半角/全角で切替)。Unicode送信だとBackSpace等が効かず、FreeRDPは
+#                Ubuntu側IMEの変換中文字を扱えないため。キーボードは独占しない (Ubuntuのショートカットが効く)
+# キーボード配列 (jp / us / Windowsの配列ID)。auto なら GNOME の入力ソース → localectl の順に見る
+keyboard_kind() {
+  local k="$WINPOD_KEYBOARD" l=""
+  if [[ $k == auto ]]; then
+    l="$(gsettings get org.gnome.desktop.input-sources sources 2>/dev/null | grep -o "'xkb', '[^']*'" | head -1 | cut -d"'" -f4)"
+    [[ -n $l ]] || l="$(localectl status 2>/dev/null | awk -F': ' '/X11 Layout/ {print $2}' | cut -d, -f1)"
+    case $l in jp*) k=jp ;; *) k=us ;; esac
+  fi
+  echo "$k"
+}
+# FreeRDP に渡すキーボードの指定
+keyboard_arg() {
+  case "$(keyboard_kind)" in
+    jp) echo "/kbd:layout:0x00000411,type:7,subtype:2,fn-key:12" ;;   # 日本語(JIS)配列。半角/全角・変換キーなどが届く
+    us) echo "/kbd:layout:0x00000409" ;;
+    *)  echo "/kbd:layout:$(keyboard_kind)" ;;
+  esac
+}
+# Windowsのタイムゾーン名。auto なら Linux のタイムゾーン(IANA名)から主なものを変換する (無ければ UTC)
+windows_timezone() {
+  [[ $WINPOD_TIMEZONE != auto ]] && { echo "$WINPOD_TIMEZONE"; return; }
+  local tz; tz="$(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null || true)"
+  case $tz in
+    Asia/Tokyo) echo "Tokyo Standard Time" ;;
+    Asia/Seoul) echo "Korea Standard Time" ;;
+    Asia/Shanghai|Asia/Hong_Kong) echo "China Standard Time" ;;
+    Asia/Taipei) echo "Taipei Standard Time" ;;
+    Asia/Singapore) echo "Singapore Standard Time" ;;
+    Australia/Sydney|Australia/Melbourne) echo "AUS Eastern Standard Time" ;;
+    Europe/London) echo "GMT Standard Time" ;;
+    Europe/Paris|Europe/Brussels|Europe/Madrid) echo "Romance Standard Time" ;;
+    Europe/Berlin|Europe/Amsterdam|Europe/Rome|Europe/Vienna|Europe/Zurich|Europe/Stockholm) echo "W. Europe Standard Time" ;;
+    America/New_York|America/Toronto) echo "Eastern Standard Time" ;;
+    America/Chicago) echo "Central Standard Time" ;;
+    America/Denver) echo "Mountain Standard Time" ;;
+    America/Los_Angeles|America/Vancouver) echo "Pacific Standard Time" ;;
+    *) echo "UTC" ;;
+  esac
+}
+
+# FreeRDP に引数を渡して起動する: start_freerdp <前に付けるコマンド...> -- <FreeRDP> <引数...>
+# パスワードがコマンドライン(同じPCの別のユーザーにも ps で見える)に出ないよう、引数はすべて
+# 環境変数(本人しか読めない)に入れ、FreeRDP には /args-from:env:<名前> で読ませる
+rdp_env_name() { echo "WINPOD_RDP_ARGS_${WINPOD_RDP_PORT}"; }
+# 動いている FreeRDP を探すときの pgrep -f の正規表現 (古い版のように /v: を直接渡したものも含む)
+rdp_pattern() { echo "^[^ ]*freerdp[^ ]* (/v:127\.0\.0\.1:${WINPOD_RDP_PORT} |/args-from:env:$(rdp_env_name)\$)"; }
+start_freerdp() {
+  local -a pre=()
+  while [[ $1 != -- ]]; do pre+=("$1"); shift; done; shift
+  local rdp="$1"; shift
+  local IFS=$'\n'
+  export "$(rdp_env_name)=$*"
+  exec "${pre[@]}" "$rdp" "/args-from:env:$(rdp_env_name)"   # 呼び出し側は & で裏に回すこと (このシェルは FreeRDP に置き換わる)
+}
+
+freerdp_common_args() {
+  printf '%s\n' \
+    "/v:127.0.0.1:${WINPOD_RDP_PORT}" "/u:${WINPOD_WINUSER}" "/p:${WINPOD_WINPASS}" \
+    "/cert:ignore" "/sec:tls" \
+    "-compression" \
+    "-wallpaper" "-themes" "-menu-anims" "-window-drag" "-aero" "-fonts" \
+    "$(keyboard_arg)" "-grab-keyboard" "-grab-mouse" \
+    "/sound:sys:${WINPOD_RDP_AUDIO},format:1${WINPOD_SPEAKER_DEVICE:+,dev:$WINPOD_SPEAKER_DEVICE}" \
+    "/microphone:sys:${WINPOD_RDP_AUDIO},format:1${WINPOD_MIC_DEVICE:+,dev:$WINPOD_MIC_DEVICE}" \
+    "+clipboard"
+}
+
+vm_running() {
+  [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null
+}
+
+# ---------------------------------------------------------------------------
+# コマンド
+# ---------------------------------------------------------------------------
+cmd_fetch() {
+  mkdir -p "$WINPOD_HOME"
+  if [[ -f "$ISO" ]]; then
+    info "Windows ISO は取得済み: $ISO ($(du -h "$ISO" | cut -f1))"
+    return 0
+  fi
+  [[ -n "$WINPOD_ISO" ]] && die "指定されたISOが見つかりません: $WINPOD_ISO"
+  have curl || have wget || die "curl か wget が必要です。"
+  info "Windows 11 Enterprise LTSC 評価版 (日本語) ISO をダウンロードしています (約4.9GB)..."
+  info "  $WINPOD_ISO_URL"
+  if have curl; then
+    curl -fL --retry 5 -C - -o "$ISO.part" "$WINPOD_ISO_URL" || die "ISOのダウンロードに失敗しました。"
+  else
+    wget -c -O "$ISO.part" "$WINPOD_ISO_URL" || die "ISOのダウンロードに失敗しました。"
+  fi
+  mv "$ISO.part" "$ISO"
+  info "ISO取得完了: $ISO ($(du -h "$ISO" | cut -f1))"
+}
+
+cmd_setup() {
+  require_tools
+  mkdir -p "$WINPOD_HOME"
+  [[ -f "$ISO" ]] || cmd_fetch
+  if [[ ! -f "$DISK" ]]; then
+    info "仮想ディスクを作成しています (${WINPOD_DISK_GB}GB, 可変サイズ)"
+    qemu-img create -f qcow2 "$DISK" "${WINPOD_DISK_GB}G" >>"$LOG_FILE" 2>&1 || die "ディスク作成に失敗しました。"
+  fi
+  [[ -f "$OVMF_VARS" ]] || cp "$(ovmf_vars_template)" "$OVMF_VARS"
+  write_seed
+  info "準備完了。'winpod install' でWindowsの無人インストールを開始します。"
+}
+
+cmd_install() {
+  require_tools; require_app
+  [[ -f "$DISK" && -f "$SEED_ISO" ]] || cmd_setup
+  vm_running && die "VMは既に起動中です。'winpod stop' で止めてから実行してください。"
+  if [[ -f "$INSTALLED_STAMP" ]]; then
+    warn "既にインストール済みです。やり直す場合は 'winpod reset' を実行してください。"
+    return 1
+  fi
+  start_swtpm
+  info "Windowsの無人インストールを開始します (初回のみ、進行状況のウィンドウが出ます)。"
+  info "  完了まで20〜40分ほどかかります。途中の操作は不要です。"
+  mapfile -d '' -t QARGS < <(build_qemu install)
+  setsid qemu-system-x86_64 "${QARGS[@]}" >>"$LOG_FILE" 2>&1 &
+  disown
+  sleep 2
+  vm_running || die "VMの起動に失敗しました。ログ: $LOG_FILE"
+
+  # Windowsのインストール CD は「Press any key to boot from CD」で5秒だけキー入力を待つ。
+  # 無人なので、起動直後しばらくキーを送り続けてCDから起動させる
+  # UEFI(セキュアブート/TPM)の初期化に20〜40秒かかるので、起動から60秒間キーを送り続ける。
+  # 送るのは F12: CDのプロンプトには「何かのキー」として効き、インストール画面では何も起きない
+  # (スペースやEnterだと、インストーラの Cancel ボタンを押してしまう)
+  local deadline=$((SECONDS + 60))
+  while (( SECONDS < deadline )); do
+    qmp '{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"f12"}]}}' >/dev/null || true
+  done
+  info "インストーラを起動しました。Windowsのインストールと ${APP_NAME} の導入を待っています..."
+
+  # 初回ログオン時のスクリプトが最後に RDP を有効化するので、RDPが応答したら完了とみなす
+  local waited=0 limit=$((90 * 60))
+  while (( waited < limit )); do
+    vm_running || die "インストール中にVMが終了しました。ログ: $LOG_FILE"
+    if rdp_alive; then
+      touch "$INSTALLED_STAMP"
+      info "インストール完了 (所要 $((waited / 60)) 分)。Windowsを一度シャットダウンします..."
+      # インストール時の自動ログインのセッションが残っていると、RDP接続時に
+      # 「別のユーザーがサインインしています」と聞かれる。一度落として、次回は誰もいない状態で起動する
+      sleep 30
+      cmd_stop
+      info "準備完了。'winpod run' で ${APP_NAME} を開けます。"
+      return 0
+    fi
+    sleep 20; waited=$((waited + 20))
+    (( waited % 300 == 0 )) && info "  ...待機中 ($((waited / 60)) 分経過, ディスク使用量 $(du -h "$DISK" | cut -f1))"
+  done
+  die "90分経ってもインストールが終わりませんでした。'winpod screenshot' で画面を確認してください。"
+}
+
+# 現在のVM画面を PNG で保存 (トラブル調査用)
+cmd_screenshot() {
+  local out="${1:-$WINPOD_HOME/screen.png}"
+  vm_running || die "VMは起動していません。"
+  qmp "{\"execute\":\"screendump\",\"arguments\":{\"filename\":\"$out\",\"format\":\"png\"}}" >/dev/null \
+    || die "画面の取得に失敗しました。"
+  sleep 1
+  [[ -f "$out" ]] && info "保存しました: $out" || die "画面の取得に失敗しました。"
+}
+
+# VMをヘッドレスで起動 (既に動いていれば何もしない)
+# QMP で移行(=一時停止の保存/再開)の状態を取る。応答が空でもエラーにしない
+migrate_status() {
+  qmp '{"execute":"query-migrate"}' | grep -o '"status": *"[a-z-]*"' | tail -1 | grep -o '[a-z-]*"$' | tr -d '"' || true
+}
+# 一時停止の保存形式: ファイルに直接・複数の流れで並列に書く (mapped-ram + multifd)。
+# 1本の流れで書くより保存も再開もずっと速い
+migrate_caps() {
+  qmp '{"execute":"migrate-set-capabilities","arguments":{"capabilities":[{"capability":"mapped-ram","state":true},{"capability":"multifd","state":true}]}}' \
+      '{"execute":"migrate-set-parameters","arguments":{"multifd-channels":4}}' >/dev/null || true
+}
+
+boot_headless() {
+  vm_running && return 0
+  start_swtpm
+  mapfile -d '' -t QARGS < <(build_qemu run)
+  local sig; sig="$(printf '%s\n' "${QARGS[@]}" | sha256sum | cut -c1-16)"
+  if [[ -f "$STATE_FILE" && "$(cat "$STATE_SIG" 2>/dev/null)" == "$sig" ]]; then
+    # 一時停止した状態から再開する (Windowsの起動を待たずに数秒で戻る)
+    info "一時停止したWindowsを再開しています..."
+    setsid qemu-system-x86_64 "${QARGS[@]}" -incoming defer >>"$LOG_FILE" 2>&1 &
+    disown
+    local i st=""
+    for ((i = 0; i < 40; i++)); do [[ -S "$MON_SOCK" ]] && vm_running && break; sleep 0.25; done
+    migrate_caps
+    qmp "{\"execute\":\"migrate-incoming\",\"arguments\":{\"uri\":\"file:$STATE_FILE\"}}" >/dev/null || true
+    for ((i = 0; i < 240; i++)); do
+      sleep 0.25
+      vm_running || break
+      st="$(migrate_status)"
+      [[ "$st" == completed || "$st" == failed ]] && break
+    done
+    if [[ "$st" == completed ]] && vm_running; then
+      qmp '{"execute":"cont"}' >/dev/null || true
+      # 再開した時点でディスクの中身が先へ進むので、古い保存状態は二度と使えない → すぐ消す
+      rm -f "$STATE_FILE" "$STATE_SIG"
+      return 0
+    fi
+    warn "再開できなかったので、普通に起動し直します。"
+    vm_running && kill "$(cat "$PID_FILE")" 2>/dev/null; sleep 1
+    rm -f "$STATE_FILE" "$STATE_SIG"
+    start_swtpm
+  elif [[ -f "$STATE_FILE" ]]; then
+    warn "設定が変わったため一時停止した状態は使えません。普通に起動します。"
+    rm -f "$STATE_FILE" "$STATE_SIG"
+  fi
+  setsid qemu-system-x86_64 "${QARGS[@]}" >>"$LOG_FILE" 2>&1 &
+  disown
+  sleep 2
+  vm_running || { warn "VMの起動に失敗しました。ログ: $LOG_FILE"; tail -8 "$LOG_FILE" >&2; return 1; }
+}
+
+# Windowsを一時停止する: メモリの中身をファイルに保存してVMを止める。次の winpod run で数秒で再開できる
+# (シャットダウンと違い、Windowsの起動・LINEの起動を待たなくてよい)
+cmd_suspend() {
+  vm_running || { info "VMは起動していません。"; return 0; }
+  info "Windowsを一時停止しています (メモリの中身を保存)..."
+  pkill -f -- "$(rdp_pattern)" 2>/dev/null || true
+  mapfile -d '' -t QARGS < <(build_qemu run)
+  local sig; sig="$(printf '%s\n' "${QARGS[@]}" | sha256sum | cut -c1-16)"
+  rm -f "$STATE_FILE.tmp"
+  ( umask 077; : >"$STATE_FILE.tmp" )
+  # 先にVMを止めてから保存する (動かしたまま保存すると、書き換わったメモリを何度も書き直すことになる)
+  qmp '{"execute":"stop"}' >/dev/null || true
+  migrate_caps
+  qmp "{\"execute\":\"migrate\",\"arguments\":{\"uri\":\"file:$STATE_FILE.tmp\"}}" >/dev/null || true
+  local i st=""
+  for ((i = 0; i < 1200; i++)); do
+    sleep 0.25
+    st="$(migrate_status)"
+    [[ "$st" == completed || "$st" == failed || "$st" == cancelled ]] && break
+  done
+  if [[ "$st" != completed ]]; then
+    rm -f "$STATE_FILE.tmp"
+    qmp '{"execute":"cont"}' >/dev/null || true
+    die "一時停止に失敗しました (状態: ${st:-不明})。'winpod shutdown' でシャットダウンしてください。"
+  fi
+  qmp '{"execute":"quit"}' >/dev/null || true
+  for ((i = 0; i < 20; i++)); do vm_running || break; sleep 0.5; done
+  mv "$STATE_FILE.tmp" "$STATE_FILE"; printf '%s\n' "$sig" >"$STATE_SIG"
+  stop_swtpm || true
+  info "一時停止しました ($(du -h "$STATE_FILE" | cut -f1))。'winpod' で再開できます。"
+}
+
+
+# FreeRDPのウィンドウは開いた直後に最大化された状態になることがあり、そのままだと GNOME が
+# 「元の大きさ」を知らないため、タイトルバーを掴んで引き出しても小さくならない。
+# 開いた直後に一度だけ最大化を解除して、元の大きさ(WINPOD_WINDOW_SIZE)を覚えさせる。
+unmaximize_on_start() {
+  python3 -c 'import Xlib' 2>/dev/null || return 0
+  python3 -I - "$APP_WMCLASS" <<'EOF' >>"$LOG_FILE" 2>&1 &
+import time
+import sys
+from Xlib import display, X, protocol
+WMCLASS = sys.argv[1]
+d = display.Display(); root = d.screen().root; A = d.intern_atom
+MV, MH, ST = A('_NET_WM_STATE_MAXIMIZED_VERT'), A('_NET_WM_STATE_MAXIMIZED_HORZ'), A('_NET_WM_STATE')
+def find(parent=None, depth=0):
+    # GNOMEは窓を枠(フレーム)の中に入れ直すので、ルート直下だけでなく1段下まで探す
+    for w in (parent or root).query_tree().children:
+        try:
+            c = w.get_wm_class()
+            if c and c[1] == WMCLASS and w.get_attributes().map_state == X.IsViewable:
+                return w
+            if depth == 0:
+                r = find(w, 1)
+                if r:
+                    return r
+        except Exception:
+            pass
+end = time.time() + 30
+while time.time() < end:
+    w = find()
+    if w:
+        time.sleep(1.0)  # WMが最大化を適用し終えるのを待つ
+        st = w.get_full_property(ST, A('ATOM'))
+        if st and (MV in st.value or MH in st.value):
+            ev = protocol.event.ClientMessage(window=w, client_type=ST, data=(32, [0, MV, MH, 2, 0]))
+            root.send_event(ev, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+            d.flush()
+        break
+    time.sleep(0.3)
+EOF
+  disown
+}
+
+# Linuxでコピーした画像を、LINE(Windows)にも貼れるようにする。
+# スクリーンショットなどは image/png だけをクリップボードに出すが、FreeRDP(SDL版)はディストリ版だと
+# PNGをWindowsの画像形式(CF_DIB)に変換できず、空のデータを渡してしまう (BMPなら変換できる)。
+# そこで画像がコピーされたら、このヘルパーがクリップボードを預かり直して PNG と BMP の両方を出す。
+# Linuxのアプリは今までどおりPNGを、FreeRDPはBMPを受け取る。BMPへの変換は求められたときだけ行う。
+# X11(XWayland)のクリップボードとして出すと、GNOMEがWaylandのアプリにもそのまま見せてくれる。
+clip_bridge() {
+  [[ $WINPOD_CLIP_IMAGE == on && -n ${DISPLAY:-} ]] || return 0
+  python3 -c 'import Xlib.ext.xfixes' 2>/dev/null || { warn "python3-xlib が無いため、コピーした画像をLINEに貼れません"; return 0; }
+  pkill -f -- '^python3 -I - winpod-clip' 2>/dev/null || true
+  python3 -I - winpod-clip "$1" <<'EOF' >>"$LOG_FILE" 2>&1 &
+import os, sys, select, subprocess, time
+from Xlib import X, Xatom, display
+from Xlib.ext import xfixes
+watch_pid = int(sys.argv[2])
+d = display.Display(); A = d.intern_atom
+CLIP, TARGETS, INCR, TS = A('CLIPBOARD'), A('TARGETS'), A('INCR'), A('TIMESTAMP')
+PNG, BMP, PROP, ATOM = A('image/png'), A('image/bmp'), A('WINPOD_CLIP'), Xatom.ATOM
+win = d.screen().root.create_window(0, 0, 1, 1, 0, X.CopyFromParent, event_mask=X.PropertyChangeMask)
+d.xfixes_query_version()
+d.xfixes_select_selection_input(win, CLIP, xfixes.XFixesSetSelectionOwnerNotifyMask)
+CHUNK = 128 * 1024
+owned, png, bmp, outgoing = False, None, None, {}
+def log(m): print('[clip] ' + m, flush=True)
+
+
+def next_event(deadline):
+    while True:
+        if d.pending_events(): return d.next_event()
+        t = deadline - time.time()
+        if t <= 0: return None
+        select.select([d], [], [], t)
+
+def fetch(target, timeout=3.0):
+    # 他のアプリからクリップボードの中身を受け取る (大きいデータは INCR で分割されて届く)
+    win.delete_property(PROP)
+    win.convert_selection(CLIP, target, PROP, X.CurrentTime); d.flush()
+    end = time.time() + timeout
+    while True:
+        ev = next_event(end)
+        if ev is None: return None
+        if ev.type == X.SelectionNotify and ev.selection == CLIP: break
+        handle(ev)
+    if ev.property == X.NONE: return None
+    r = win.get_full_property(PROP, X.AnyPropertyType, sizehint=1 << 28)
+    win.delete_property(PROP); d.flush()
+    if r is None: return None
+    if r.property_type != INCR: return r.value
+    buf = bytearray(); end = time.time() + 10
+    while time.time() < end:
+        ev = next_event(end)
+        if ev is None: break
+        if ev.type == X.PropertyNotify and ev.window == win and ev.atom == PROP and ev.state == X.PropertyNewValue:
+            r = win.get_full_property(PROP, X.AnyPropertyType, sizehint=1 << 28)
+            win.delete_property(PROP); d.flush()
+            if not r or not len(r.value): return bytes(buf)
+            buf += r.value
+        else:
+            handle(ev)
+    return None
+
+def to_bmp(data):
+    try:
+        import gi; gi.require_version('GdkPixbuf', '2.0')
+        from gi.repository import GdkPixbuf
+        ld = GdkPixbuf.PixbufLoader.new_with_type('png'); ld.write(data); ld.close()
+        ok, buf = ld.get_pixbuf().save_to_bufferv('bmp', [], [])
+        return bytes(buf)
+    except Exception as e:
+        try:
+            import io; from PIL import Image
+            out = io.BytesIO(); Image.open(io.BytesIO(data)).convert('RGB').save(out, 'BMP'); return out.getvalue()
+        except Exception as e2:
+            log('BMPに変換できません: %s / %s' % (e, e2)); return None
+
+def reply(ev, prop):
+    from Xlib.protocol import event
+    e = event.SelectionNotify(time=ev.time, requestor=ev.requestor, selection=ev.selection, target=ev.target, property=prop)
+    ev.requestor.send_event(e); d.flush()
+
+def serve(ev):
+    global bmp
+    prop = ev.property or ev.target
+    req = ev.requestor
+    if ev.target == TARGETS:
+        req.change_property(prop, ATOM, 32, [TARGETS, TS, PNG, BMP])
+    elif ev.target == TS:
+        req.change_property(prop, Xatom.INTEGER, 32, [0])
+    elif ev.target in (PNG, BMP):
+        if ev.target == BMP and bmp is None: bmp = to_bmp(png)
+        data = png if ev.target == PNG else bmp
+        if data is None: return reply(ev, X.NONE)
+        if len(data) <= CHUNK:
+            req.change_property(prop, ev.target, 8, data)
+        else:
+            # 大きいデータは INCR で分けて渡す (相手が読み終えてプロパティを消すたびに次を書く)
+            req.change_attributes(event_mask=X.PropertyChangeMask)
+            req.change_property(prop, INCR, 32, [len(data)])
+            outgoing[(req.id, prop)] = [req, prop, ev.target, data, 0]
+    else:
+        return reply(ev, X.NONE)
+    reply(ev, prop)
+
+dirty = True
+def handle(ev):
+    global owned, dirty
+    if isinstance(ev, xfixes.SelectionNotify):
+        dirty = True  # クリップボードの持ち主が変わった (中身を調べるのは後で)
+    elif ev.type == X.SelectionRequest:
+        serve(ev)
+    elif ev.type == X.SelectionClear:
+        owned = False
+    elif ev.type == X.PropertyNotify and ev.state == X.PropertyDelete and (ev.window.id, ev.atom) in outgoing:
+        o = outgoing[(ev.window.id, ev.atom)]
+        req, prop, target, data, pos = o
+        part = data[pos:pos + CHUNK]
+        req.change_property(prop, target, 8, part); d.flush()
+        o[4] = pos + len(part)
+        if not part: del outgoing[(ev.window.id, ev.atom)]
+
+def changed():
+    global owned, png, bmp
+    if d.get_selection_owner(CLIP) == win: return
+    owned = False
+    t = fetch(TARGETS)
+    if not t: return
+    t = set(t)
+    if PNG not in t or BMP in t: return
+    data = fetch(PNG)
+    if not data: return
+    png, bmp = bytes(data), None
+    win.set_selection_owner(CLIP, X.CurrentTime); d.flush()
+    owned = d.get_selection_owner(CLIP) == win
+    log('画像をPNGとBMPの両方で出しました (%d bytes)%s' % (len(png), '' if owned else ' (失敗)'))
+
+def alive():
+    try: os.kill(watch_pid, 0); return True
+    except OSError: return False
+
+while alive():
+    if dirty:
+        dirty = False; changed()
+    ev = next_event(time.time() + 2)
+    if ev is not None: handle(ev)
+# LINEのウィンドウを閉じたら終了する。画像を預かったままなら、Linuxのクリップボードに戻しておく
+if owned and png:
+    subprocess.run(['wl-copy', '--type', 'image/png'], input=png)
+EOF
+  disown
+}
+
+# WINPOD_SHARE_FOLDERS のフォルダを、Windowsのドライブとして見せる FreeRDP の引数 (/drive:名前,パス) を出す。
+# Windowsでは「PC」の中に「名前 (tsclient)」として出る。ここに書いたフォルダだけが見え、Windowsから読み書きできる
+share_folder_args() {
+  local item name path n
+  local -A used=([winpod]=1 [linevm]=1)
+  local IFS=','
+  for item in $WINPOD_SHARE_FOLDERS; do
+    item="${item#"${item%%[![:space:]]*}"}"; item="${item%"${item##*[![:space:]]}"}"   # 前後の空白を除く
+    [[ -n $item ]] || continue
+    if [[ $item == *=* ]]; then name="${item%%=*}"; path="${item#*=}"; else name=""; path="$item"; fi
+    [[ $path == "~" || $path == "~/"* ]] && path="$HOME${path:1}"
+    if [[ ! -d $path ]]; then warn "共有するフォルダが見つかりません: $path"; continue; fi
+    path="$(cd "$path" && pwd -P)"
+    [[ -n $name ]] || name="$(basename "$path")"
+    name="${name//[\\\/:*?\"<>|,]/_}"   # Windowsのドライブ名に使えない文字は _ に
+    n="$name"; local i=2; while [[ -n ${used[$n]:-} ]]; do n="$name-$i"; ((i++)); done
+    used[$n]=1
+    printf '/drive:%s,%s\n' "$n" "$path"
+  done
+}
+
+# LINEに通知が来た(Windows側でウィンドウが点滅した = attention.txt が更新された)ら、Ubuntu側のDockの
+# LINEのアイコンを「注意を引く」状態にする。LINEのウィンドウに戻ったら(focus.txt が 1)元に戻す。
+# Dock (Ubuntu Dock / Dash to Dock / Dash to Panel) が対応している Unity LauncherEntry の仕組みを使う
+attention_bridge() {
+  python3 -c 'from gi.repository import Gio' 2>/dev/null || return 0
+  pkill -f -- '^python3 -I - winpod-attention' 2>/dev/null || true
+  python3 -I - winpod-attention "$1" "$SHARE_DIR" "$APP_DESKTOP_ID" <<'EOF' >>"$LOG_FILE" 2>&1 &
+import os, sys, time
+from gi.repository import Gio, GLib
+pid, share, desktop_id = int(sys.argv[2]), sys.argv[3], sys.argv[4]
+bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+def set_urgent(on):
+    bus.emit_signal(None, '/com/canonical/unity/launcherentry/winpod', 'com.canonical.Unity.LauncherEntry', 'Update',
+                    GLib.Variant('(sa{sv})', ('application://%s.desktop' % desktop_id, {'urgent': GLib.Variant('b', on)})))
+    bus.flush_sync(None)
+def read(name):
+    try:
+        with open(os.path.join(share, name)) as f: return f.read().strip()
+    except OSError: return ''
+seen, urgent = read('attention.txt'), False
+while True:
+    try: os.kill(pid, 0)
+    except OSError: break
+    a, focused = read('attention.txt'), read('focus.txt') != '0'
+    if a != seen:
+        seen = a
+        if not focused and not urgent: set_urgent(True); urgent = True
+    if focused and urgent: set_urgent(False); urgent = False
+    time.sleep(1)
+if urgent: set_urgent(False)
+EOF
+  disown
+}
+
+# FreeRDPの出力から、ウィンドウのフォーカスの出入りを読み取って focus.txt に書き、残りをログに書く
+focus_filter() {
+  awk -v f="$SHARE_DIR/focus.txt" -v keep="$1" '
+    /SDL_EVENT_WINDOW_FOCUS_GAINED/ { print "1" > f; close(f); print "[focus] gained"; fflush(); next }
+    /SDL_EVENT_WINDOW_FOCUS_LOST/   { print "0" > f; close(f); print "[focus] lost"; fflush(); next }
+    keep == 0 && /\[DEBUG\]\[com\.freerdp\.client\.SDL\]/ { next }
+    { print; fflush() }'
+}
+
+# 動かすアプリの情報を、Windows側の常駐スクリプトが読む形で共有フォルダに置く
+write_app_conf() {
+  {
+    echo "process=$APP_PROCESS"
+    echo "title=$APP_WINDOW_TITLE"
+    echo "launcher=$APP_LAUNCHER"
+    echo "fit=$APP_FIT"
+  } >"$SHARE_DIR/app.conf"
+}
+
+# キー操作の補正の設定を、Windows側の常駐スクリプトが読む形で共有フォルダに置く
+write_keys_conf() {
+  local k=",${WINPOD_IME_TOGGLE_KEYS// /},"
+  {
+    echo "shift0_tilde=$WINPOD_SHIFT0_TILDE"
+    echo "lshift_tap=$([[ $k == *,lshift-tap,* ]] && echo on || echo off)"
+    echo "ctrl_colon=$([[ $k == *,ctrl-colon,* ]] && echo on || echo off)"
+    echo "mozc_keys=$WINPOD_MOZC_KEYS"
+  } >"$SHARE_DIR/keys.conf"
+}
+
+cmd_run() {
+  require_tools; require_freerdp; require_app
+  [[ -f "$INSTALLED_STAMP" ]] || die "まだインストールされていません。'winpod install' を先に実行してください。"
+  local rdp; rdp="$(freerdp_bin)"
+  if ! vm_running; then
+    info "Windowsを裏で起動しています (画面は出しません)..."
+    boot_headless || return 1
+  fi
+  info "Windowsの準備を待っています..."
+  wait_rdp 300 || { warn "Windowsが応答しません。ログ: $LOG_FILE"; return 1; }
+  info "${APP_NAME}のウィンドウを表示します。"
+  # LINE専用の1枚のウィンドウ: Windows側はシェル(winpod-shell.ps1)がLINEだけを画面いっぱいに出し続け、
+  # Ubuntu側では普通のウィンドウとして GNOME が移動・サイズ変更・最大化・最小化を行う。
+  # (RemoteApp方式は GNOME と Windows がウィンドウを二重管理するため、スナップや最大化で固まった)
+  # /dynamic-resolution: ウィンドウの大きさが変わるたびにWindowsの画面サイズを合わせる
+  mapfile -t RARGS < <(freerdp_common_args)
+  mapfile -t SARGS < <(share_folder_args)
+  local mark; mark="$(wc -l <"$LOG_FILE" 2>/dev/null || echo 0)"
+  # 前回のFreeRDPが残っていると同じセッションを奪い合うので終了させる
+  # (切断済みのFreeRDPはSIGTERMを無視することがあるので、待っても残れば強制終了)
+  local pat="$(rdp_pattern)" i
+  if pkill -f -- "$pat" 2>/dev/null; then
+    for i in 1 2 3 4 5 6; do pgrep -f -- "$pat" >/dev/null || break; sleep 0.5; done
+    pkill -9 -f -- "$pat" 2>/dev/null || true; sleep 0.5
+  fi
+  # Windows側のLINE専用シェルの最新版を共有フォルダに置く (シェルが自動で入れ替える)
+  mkdir -p "$SHARE_DIR"; winpod_shell_ps1 >"$SHARE_DIR/winpod-shell.ps1"
+  # linevm で作ったVM: 古い常駐スクリプトが探す名前でも置き、共有フォルダも旧名で見せる (新しい版に入れ替わるまで)
+  local -a legacy=()
+  if (( WINPOD_LEGACY )); then cp "$SHARE_DIR/winpod-shell.ps1" "$SHARE_DIR/linevm-shell.ps1"; legacy=("/drive:linevm,$SHARE_DIR"); fi
+  write_keys_conf; write_app_conf
+  local -a env=()
+  # SDL_APP_ID: Wayland上のアプリIDをメニュー項目(StartupWMClass=winpod-line)と揃え、Dockにアイコンを出す
+  # SDL_MOUSE_FOCUS_CLICKTHROUGH: 別のウィンドウから戻ったときの1回目のクリックもLINEに渡す
+  #   (無いと1回目はフォーカスを移すだけで、LINEを操作するには2回クリックが要る)
+  [[ $rdp == sdl-* ]] && env=(env SDL_VIDEODRIVER=wayland SDL_APP_ID=$APP_WMCLASS SDL_MOUSE_FOCUS_CLICKTHROUGH=1)
+  # ウィンドウのフォーカスの出入りを Windows側に伝える (通知音のため。Windows側の Sync-Focus)。
+  # SDL版FreeRDPはそれを詳細ログにしか出さないので、詳細ログを有効にして読み取り、ログファイルには書かない
+  local keepdebug=1
+  if [[ $rdp == sdl-* ]]; then
+    echo 1 >"$SHARE_DIR/focus.txt"
+    [[ -z ${WLOG_FILTER:-} ]] && keepdebug=0
+    env+=("WLOG_FILTER=${WLOG_FILTER:+$WLOG_FILTER,}com.freerdp.client.SDL:DEBUG")
+  else
+    rm -f "$SHARE_DIR/focus.txt"
+  fi
+  # パイプへの出力はまとめて送られる(フォーカスの知らせが遅れる)ので、stdbuf で1行ずつ送らせる
+  local -a linebuf=(); have stdbuf && linebuf=(stdbuf -oL -eL)
+  start_freerdp "${env[@]}" "${linebuf[@]}" -- "$rdp" "${RARGS[@]}" "/drive:winpod,$SHARE_DIR" "${legacy[@]}" "${SARGS[@]}" /dynamic-resolution "/size:${WINPOD_WINDOW_SIZE}" "/title:$APP_NAME" "/wm-class:$APP_WMCLASS" \
+    +auto-reconnect > >(exec >>"$LOG_FILE" 2>&1; focus_filter "$keepdebug") 2>&1 &
+  local rpid=$!
+  disown
+  [[ $rdp == sdl-* ]] || unmaximize_on_start
+  clip_bridge "$rpid"
+  if [[ $rdp == sdl-* ]]; then attention_bridge "$rpid"; fi
+  # 接続に失敗するとすぐ終了するので、ログオンできたことを確認するまで (最大15秒) 様子を見る
+  local i
+  for ((i = 0; i < 30; i++)); do
+    kill -0 "$rpid" 2>/dev/null || break
+    tail -n +"$((mark + 1))" "$LOG_FILE" 2>/dev/null | grep -q 'client_common_save_session_info' && break
+    sleep 0.5
+  done
+  if ! kill -0 "$rpid" 2>/dev/null; then
+    warn "${APP_NAME}のウィンドウを開けませんでした。FreeRDPのエラー:"
+    tail -n +"$((mark + 1))" "$LOG_FILE" | grep -E 'ERROR' | tail -5 >&2
+    return 1
+  fi
+  info "${APP_NAME}を開きました。閉じてもWindowsは裏で動き続けます。"
+  info "  もう一度開く: winpod run   /   完全に止める: winpod stop"
+}
+
+# Windows側の一度きりの作業 (tasks\*.ps1) で使う共通部分。
+# Confirm-Admin: 管理者の確認(UAC)の前に最前面の案内窓を出し、OKを押してもらう。
+#   裏で動くスクリプトから直接管理者権限を頼むと、確認画面が前面に出ずタスクバーで点滅するだけになるため
+guest_task_prelude() {
+  cat <<'PS1'
+function Confirm-Admin([string]$what) {
+  Add-Type -AssemblyName System.Windows.Forms
+  # このプロセスは「隠れた状態」で起動されるため、最初に表示する窓は隠されてしまう。
+  # 表示直前に ShowWindow を1回空打ちして、その指示を使い切る
+  Add-Type -Namespace LvU -Name Win -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);'
+  $f = New-Object System.Windows.Forms.Form
+  $f.Add_Load({ [void][LvU.Win]::ShowWindow($f.Handle, 1) })
+  $f.Add_Shown({ [void][LvU.Win]::ShowWindow($f.Handle, 5); $f.Activate() })
+  $f.Text = 'winpod'; $f.TopMost = $true; $f.StartPosition = 'CenterScreen'; $f.Width = 460; $f.Height = 190
+  $f.FormBorderStyle = 'FixedDialog'; $f.MaximizeBox = $false; $f.MinimizeBox = $false
+  $lb = New-Object System.Windows.Forms.Label
+  $lb.Text = $what + "`n「OK」を押したあと、Windowsの確認画面で「はい」を押してください。"
+  $lb.SetBounds(16, 16, 420, 60); $f.Controls.Add($lb)
+  $ok = New-Object System.Windows.Forms.Button
+  $ok.Text = 'OK'; $ok.SetBounds(180, 90, 90, 32); $ok.DialogResult = 'OK'; $f.Controls.Add($ok); $f.AcceptButton = $ok
+  return ($f.ShowDialog() -eq 'OK')
+}
+PS1
+}
+
+# Windowsの設定のうち管理者権限が要るもの (時刻合わせ・軽量化) を行う。案内窓とWindowsの確認で1回許可が要る。
+# 新しく作ったVMでは install のときに同じ設定が入るので不要
+cmd_tune() {
+  [[ -f "$INSTALLED_STAMP" ]] || die "まだインストールされていません。"
+  mkdir -p "$SHARE_DIR/tasks"
+  windows_tuning_ps1 >"$SHARE_DIR/tune-admin.ps1"
+  printf '%s' "$WINPOD_WIN_PAGEFILE" >"$SHARE_DIR/tune-pagefile.txt"
+  rm -f "$SHARE_DIR/tune.log"
+  {
+    printf '\xEF\xBB\xBF'
+    echo "# 実行要求: $(date '+%F %T')"
+    guest_task_prelude
+    cat <<'PS1'
+$log = '\\tsclient\winpod\tune.log'
+$adm = "$env:TEMP\winpod-tune-admin.ps1"; $alog = "$env:TEMP\winpod-tune-admin.log"
+Copy-Item '\\tsclient\winpod\tune-admin.ps1' $adm -Force; Remove-Item $alog -Force -ErrorAction SilentlyContinue
+"waiting for OK in the dialog" | Set-Content $log
+if (-not (Confirm-Admin "Windowsの時刻合わせと軽量化の設定をします。")) { "ERROR cancelled" | Add-Content $log; exit 1 }
+"waiting for UAC approval" | Add-Content $log
+# 管理者で動くプロセスからは \\tsclient が見えないので、ログは一旦ローカルに書かせて後で写す
+$p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $adm, $alog, (Get-Content '\\tsclient\winpod\tune-pagefile.txt')
+Get-Content $alog -ErrorAction SilentlyContinue | Add-Content $log
+if (Test-Path $alog) { "done" | Add-Content $log } else { "ERROR not run (UAC declined?)" | Add-Content $log }
+PS1
+  } >"$SHARE_DIR/tasks/50-tune.ps1"
+  info "Windows側で準備を始めます (${APP_NAME}のウィンドウを開いている必要があります)。"
+  pgrep -f -- "$(rdp_pattern)" >/dev/null || cmd_run
+  info "${APP_NAME}の画面に案内の窓が出たら「OK」、続くWindowsの確認画面で「はい」を押してください。"
+  local i last=""
+  for ((i = 0; i < 300; i++)); do
+    if [[ -f "$SHARE_DIR/tune.log" ]]; then
+      local cur; cur="$(tail -n 1 "$SHARE_DIR/tune.log")"
+      [[ "$cur" != "$last" ]] && { echo "  $cur"; last="$cur"; }
+      [[ "$cur" == done ]] && { info "完了しました。"; return 0; }
+      [[ "$cur" == ERROR* ]] && die "失敗しました: $cur"
+    fi
+    sleep 2
+  done
+  die "時間内に終わりませんでした。ログ: $SHARE_DIR/tune.log"
+}
+
+# 管理者権限で行うWindowsの設定 (install時の setup-line.ps1 と winpod tune の両方で使う)。引数: ログファイル
+windows_tuning_ps1() {
+  cat <<'PS1'
+param([string]$log = "$env:TEMP\winpod-tune.log", [string]$pagefile = 'on')
+$ErrorActionPreference = 'SilentlyContinue'
+function L($m) { $m | Add-Content $log }
+# --- 時刻合わせ: 一時停止から再開すると、止めていた時間の分だけWindowsの時計が遅れる。
+#     接続(再開後の winpod run)のたびに、SYSTEM権限でインターネット時刻に合わせ直す
+Set-Service W32Time -StartupType Automatic; Start-Service W32Time
+$cfg = 'HKLM\SYSTEM\CurrentControlSet\Services\W32Time\Config'
+reg add $cfg /v MaxPosPhaseCorrection /t REG_DWORD /d 0xFFFFFFFF /f | Out-Null   # 大きなずれでも直す
+reg add $cfg /v MaxNegPhaseCorrection /t REG_DWORD /d 0xFFFFFFFF /f | Out-Null
+w32tm /config /manualpeerlist:"time.windows.com,0x9 ntp.nict.jp,0x9" /syncfromflags:manual /update | Out-Null
+$xml = @'
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <SessionStateChangeTrigger><Enabled>true</Enabled><StateChange>RemoteConnect</StateChange></SessionStateChangeTrigger>
+    <LogonTrigger><Enabled>true</Enabled></LogonTrigger>
+  </Triggers>
+  <Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT5M</ExecutionTimeLimit><Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec><Command>cmd.exe</Command><Arguments>/c net start w32time &amp; w32tm /resync /force</Arguments></Exec>
+  </Actions>
+</Task>
+'@
+Register-ScheduledTask -TaskName 'winpod-timesync' -Xml $xml -Force | Out-Null
+L ("timesync task: " + [bool](Get-ScheduledTask -TaskName 'winpod-timesync'))
+w32tm /resync /force | Out-Null
+# --- 軽量化: LINEに不要な常駐機能を止める (メモリ・CPUの節約)
+$pol = 'HKLM\SOFTWARE\Policies\Microsoft'
+reg add "$pol\Dsh" /v AllowNewsAndInterests /t REG_DWORD /d 0 /f | Out-Null                       # ウィジェット
+reg add "$pol\Windows\Windows Search" /v AllowCortana /t REG_DWORD /d 0 /f | Out-Null
+reg add "$pol\Windows\Windows Search" /v DisableWebSearch /t REG_DWORD /d 1 /f | Out-Null          # 検索のWeb連携
+reg add "$pol\Windows\CloudContent" /v DisableWindowsConsumerFeatures /t REG_DWORD /d 1 /f | Out-Null # おすすめアプリ等
+reg add "$pol\Windows\WindowsCopilot" /v TurnOffWindowsCopilot /t REG_DWORD /d 1 /f | Out-Null     # Copilot
+reg add "$pol\Edge" /v StartupBoostEnabled /t REG_DWORD /d 0 /f | Out-Null                          # Edgeの先読み起動
+reg add "$pol\Edge" /v BackgroundModeEnabled /t REG_DWORD /d 0 /f | Out-Null
+# --- 書き込みを減らす: 休止状態(と高速スタートアップ)を無効にする。
+#     有効だとシャットダウンのたびにメモリの中身を hiberfil.sys (数GB) に書き出し、終了にも時間がかかる。
+#     winpod は自前の一時停止 (winpod stop) を使うので不要
+powercfg /hibernate off
+reg add 'HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power' /v HiberbootEnabled /t REG_DWORD /d 0 /f | Out-Null
+# 電源ボタン(=winpod shutdown の要求)で、確認なしにシャットダウンする
+powercfg /setacvalueindex SCHEME_CURRENT SUB_BUTTONS PBUTTONACTION 3
+powercfg /setactive SCHEME_CURRENT
+L ("hibernate off: " + -not (Test-Path C:\hiberfil.sys))
+# --- ページファイル (反映はWindowsの再起動後)
+$cs = Get-CimInstance Win32_ComputerSystem
+if ($pagefile -eq 'off') {
+  Set-CimInstance -InputObject $cs -Property @{ AutomaticManagedPagefile = $false }
+  Get-CimInstance Win32_PageFileSetting | Remove-CimInstance
+} else {
+  Set-CimInstance -InputObject $cs -Property @{ AutomaticManagedPagefile = $true }
+}
+L ("pagefile: " + $pagefile + " (automatic=" + (Get-CimInstance Win32_ComputerSystem).AutomaticManagedPagefile + ", settings=" + @(Get-CimInstance Win32_PageFileSetting).Count + ")")
+L "tuning applied"
+PS1
+}
+
+# Google日本語入力 (Mozcと同じ変換エンジン) をWindowsに入れ、Linux側のMozcの設定・辞書・学習を移す。
+# キー設定(ショートカット)やユーザー辞書を、Linuxで使っているMozcと同じにできる。
+# ※ Google日本語入力は Google の利用規約に同意して使うソフトウェア
+cmd_google_ime() {
+  [[ -f "$INSTALLED_STAMP" ]] || die "まだインストールされていません。'winpod install' を先に実行してください。"
+  local src="${MOZC_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/mozc}" f n=0
+  [[ -d "$src" ]] || src="$HOME/.mozc"
+  mkdir -p "$SHARE_DIR/tasks" "$SHARE_DIR/mozc"; chmod 700 "$SHARE_DIR/mozc"
+  for f in config1.db user_dictionary.db segment.db boundary.db cform.db; do
+    [[ -f "$src/$f" ]] && { cp "$src/$f" "$SHARE_DIR/mozc/$f"; n=$((n + 1)); }
+  done
+  if [[ $n -gt 0 ]]; then info "Mozc の設定・辞書を移します: $src ($n 個)"
+  else warn "Mozc の設定が見つからないので、Google日本語入力を入れるだけにします。"; fi
+  rm -f "$SHARE_DIR/google-ime.log"
+  {
+  printf '\xEF\xBB\xBF'   # 日本語を含むので UTF-8 の BOM を付ける (無いとWindows PowerShell 5.1が文字化けして読む)
+  echo "# 実行要求: $(date '+%F %T')   (内容が変わると、Windows側でもう一度実行される)"
+  guest_task_prelude
+  local q="'${APP_STOP_PROCESSES//,/\',\'}'"
+  echo "\$appStop = @($q)"
+  cat <<'PS1'
+# winpod google-ime: Google日本語入力を入れ、Mozcの設定を移し、既定の入力方式にする
+$ErrorActionPreference = 'SilentlyContinue'
+$log = '\\tsclient\winpod\google-ime.log'
+function L($m) { (Get-Date -Format 'HH:mm:ss') + ' ' + $m | Add-Content $log }
+# Google日本語入力の入力方式(TIP)を探す: 言語プロファイル 0x411 を持ち、説明に Google を含むもの
+function Find-Tip {
+  foreach ($k in Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\CTF\TIP') {
+    $d = (Get-ItemProperty $k.PSPath).Description + ' ' + (Get-ItemProperty "$($k.PSPath)\LanguageProfile\0x00000411\*" -EA SilentlyContinue).Description
+    if ($d -match 'Google') {
+      $prof = Get-ChildItem "$($k.PSPath)\LanguageProfile\0x00000411" -EA SilentlyContinue | Select-Object -First 1
+      if ($prof) { return '0411:' + $k.PSChildName + $prof.PSChildName }
+    }
+  }
+}
+L 'start'
+# 前回の同じ作業が残っていれば終わらせる (案内の窓を待ったままになっている場合など)
+Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object {
+  $_.ProcessId -ne $PID -and $_.CommandLine -like '*winpod-task-10-google-ime*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+$tip = Find-Tip
+if (-not $tip) {
+  $exe = "$env:TEMP\GoogleJapaneseInputSetup.exe"
+  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+  # 公式ダウンロードページと同じ「タグ付き」URL (タグが無いと INVALID_OPTION で失敗する)。usagestats=0: 利用統計を送らない
+  $url = 'https://dl.google.com/tag/s/appguid%3D%7BDDCCD2A9-025E-4142-BCEB-F467B88CF830%7D%26lang%3Dja%26browser%3D4%26usagestats%3D0%26appname%3DGoogle%2520Japanese%2520Input%26needsadmin%3Dtrue%26ap%3Dexternal-stable-universal/japanese-ime/GoogleJapaneseInputSetup.exe'
+  Remove-Item $exe -Force
+  Invoke-WebRequest $url -OutFile $exe -UseBasicParsing
+  if (-not (Test-Path $exe)) { L 'ERROR download failed'; exit 1 }
+  L 'downloaded; waiting for OK in the dialog'
+  if (-not (Confirm-Admin "Google日本語入力をインストールします。")) { L 'ERROR cancelled'; exit 1 }
+  L 'waiting for UAC approval'
+  Start-Process $exe -Verb RunAs
+  for ($i = 0; $i -lt 180 -and -not $tip; $i++) { Start-Sleep 5; $tip = Find-Tip }
+  if (-not $tip) { L 'ERROR install not finished (UAC declined or timeout)'; exit 1 }
+}
+L "installed tip=$tip"
+# Mozc の設定・辞書・学習データを移す (Windows版の保存場所は LocalLow)
+$src = '\\tsclient\winpod\mozc'
+$dst = "$env:USERPROFILE\AppData\LocalLow\Google\Google Japanese Input"
+if (Test-Path $src) {
+  New-Item -ItemType Directory -Force $dst | Out-Null
+  Get-Process GoogleIMEJa* | Stop-Process -Force
+  Start-Sleep 1
+  foreach ($f in Get-ChildItem $src) { Copy-Item $f.FullName (Join-Path $dst $f.Name) -Force; L ('copied ' + $f.Name) }
+  Remove-Item "$src\*" -Force
+}
+# 入力方式を Google日本語入力 だけにする。Microsoft IME が並んで残っていると、既定を変えても
+# 起動済みのアプリ(LINE)が Microsoft IME を使い続け、Mozcのキー設定が効かない
+$list = Get-WinUserLanguageList
+$ja = $list | Where-Object { $_.LanguageTag -like 'ja*' } | Select-Object -First 1
+if ($ja) { $ja.InputMethodTips.Clear(); $ja.InputMethodTips.Add($tip) }
+Set-WinUserLanguageList $list -Force
+Set-WinDefaultInputMethodOverride -InputTip $tip
+# 起動中のアプリにも反映させるため再起動する (常駐スクリプトが自動で起動し直す)
+Get-Process -Name $appStop -ErrorAction SilentlyContinue | ForEach-Object { $_.CloseMainWindow() | Out-Null }
+Start-Sleep 3
+Get-Process -Name $appStop -ErrorAction SilentlyContinue | Stop-Process -Force
+L 'done'
+PS1
+  } >"$SHARE_DIR/tasks/10-google-ime.ps1"
+  info "Windows側で準備を始めます (${APP_NAME}のウィンドウを開いている必要があります)。"
+  pgrep -f -- "$(rdp_pattern)" >/dev/null || cmd_run
+  info "途中でWindowsの確認(このアプリがデバイスに変更を加えることを許可しますか?)が${APP_NAME}の画面に出たら「はい」を押してください。"
+  local i last=""
+  for ((i = 0; i < 600; i++)); do
+    if [[ -f "$SHARE_DIR/google-ime.log" ]]; then
+      local cur; cur="$(tail -n 1 "$SHARE_DIR/google-ime.log")"
+      [[ "$cur" != "$last" ]] && { echo "  $cur"; last="$cur"; }
+      [[ "$cur" == *" done"* ]] && { info "完了しました。日本語入力は Google日本語入力 になります (半角/全角で切り替え)。"; info "反映されない場合は LINE を開き直してください。"; rm -rf "$SHARE_DIR/mozc"; return 0; }
+      [[ "$cur" == *ERROR* ]] && { rm -rf "$SHARE_DIR/mozc"; die "失敗しました: $cur"; }
+    fi
+    sleep 2
+  done
+  rm -rf "$SHARE_DIR/mozc"
+  die "時間内に終わりませんでした。ログ: $SHARE_DIR/google-ime.log"
+}
+
+# マイクの一覧 (WINPOD_MIC_DEVICE に書く名前を調べる用)
+cmd_mics() {
+  if have pactl; then pactl list sources short | awk '$2 !~ /\.monitor$/ {print "  " $2}'
+  elif have wpctl; then
+    local id
+    for id in $(wpctl status 2>/dev/null | sed -n '/Sources:/,/Filters:/p' | grep -E '[0-9]+\. ' | sed -E 's/^[^0-9]*([0-9]+)\..*/\1/'); do
+      wpctl inspect "$id" 2>/dev/null | sed -n 's/^[ *]*node.name = "\(.*\)"/  \1/p'
+    done
+  else die "pactl も wpctl も見つかりません。"; fi
+  echo
+  echo "使うマイクを $WINPOD_CONFIG に WINPOD_MIC_DEVICE=名前 の形で書き、winpod を開き直してください。"
+}
+
+# トラブル時にWindowsのデスクトップ全体をRDPで開く (通常は使わない)
+cmd_desktop() {
+  require_tools; require_freerdp
+  [[ -f "$DISK" ]] || die "まだセットアップされていません。"
+  local rdp; rdp="$(freerdp_bin)"
+  if ! vm_running; then info "Windowsを裏で起動しています..."; boot_headless || return 1; fi
+  wait_rdp 300 || { warn "起動待ちタイムアウト。ログ: $LOG_FILE"; return 1; }
+  info "Windowsデスクトップを開きます (トラブル調査用)。"
+  mapfile -t RARGS < <(freerdp_common_args)
+  start_freerdp -- "$rdp" "${RARGS[@]}" >>"$LOG_FILE" 2>&1 &
+  disown
+}
+
+cmd_stop() {
+  # 一時停止中の状態が残っていたら破棄する (シャットダウン扱い)
+  [[ -f "$STATE_FILE" ]] && { rm -f "$STATE_FILE" "$STATE_SIG"; info "一時停止していた状態を破棄しました。"; }
+  if ! vm_running; then info "VMは起動していません。"; else
+    info "Windowsをシャットダウンしています..."
+    # LINEのウィンドウが開いていれば、Windowsの中の常駐スクリプトに shutdown を頼む (数秒で綺麗に止まる)。
+    # 電源ボタン(ACPI)の要求は、ユーザーがログオン中だと無視されることがある
+    if pgrep -f -- "$(rdp_pattern)" >/dev/null && [[ -d "$SHARE_DIR/tasks" ]]; then
+      printf '# %s\nshutdown.exe /s /t 0 /f\n' "$(date +%s)" >"$SHARE_DIR/tasks/90-shutdown.ps1"
+      local j; for ((j = 0; j < 40; j++)); do vm_running || break; sleep 1; done
+      rm -f "$SHARE_DIR/tasks/90-shutdown.ps1"
+    fi
+    # QMPでACPIシャットダウン要求 (Windowsが応答すれば綺麗に止まる)
+    if vm_running && [[ -S "$MON_SOCK" ]]; then
+      { printf '{"execute":"qmp_capabilities"}\n{"execute":"system_powerdown"}\n'; sleep 1; } \
+        | timeout 5 socat - "UNIX-CONNECT:$MON_SOCK" >/dev/null 2>&1 || true
+    fi
+    # 最大60秒待って、落ちなければ強制終了
+    local i; for i in $(seq 1 60); do vm_running || break; sleep 1; done
+    if vm_running; then warn "応答しないため強制終了します。"; kill "$(cat "$PID_FILE")" 2>/dev/null || true; fi
+  fi
+  stop_swtpm || true
+}
+
+cmd_reset() {
+  local ans=""
+  echo "VM (Windowsとその中のLINEのデータ) を削除して作り直します: $DISK"
+  read -r -p "本当に削除しますか? [y/N] " ans
+  [[ "$ans" =~ ^[yY]$ ]] || { echo "中止しました。"; return; }
+  cmd_stop
+  rm -f "$DISK" "$OVMF_VARS" "$INSTALLED_STAMP" "$STATE_FILE" "$STATE_SIG"
+  info "削除しました。'winpod install' で作り直せます (ISOは保持)。"
+}
+
+cmd_status() {
+  echo "${C_B}winpod $VERSION 状態${C_0}"
+  echo "  データ: $WINPOD_HOME"
+  echo "  ISO:    $( [[ -f $ISO ]] && echo "あり ($(du -h "$ISO"|cut -f1))" || echo "未取得" )"
+  echo "  ディスク: $( [[ -f $DISK ]] && echo "あり ($(du -h "$DISK"|cut -f1) 使用)" || echo "未作成" )"
+  echo "  状態:   $( [[ -f $INSTALLED_STAMP ]] && echo "インストール済み" || echo "未インストール" )"
+  echo "  VM:     $( vm_running && echo "起動中 (PID $(cat "$PID_FILE"))" || { [[ -f $STATE_FILE ]] && echo "一時停止中" || echo "停止"; } )"
+}
+
+cmd_doctor() {
+  echo "${C_B}winpod $VERSION 診断${C_0}"
+  local ok=1
+  for t in qemu-system-x86_64 qemu-img xorriso swtpm; do
+    if have "$t"; then echo "  [OK] $t"; else echo "  [NG] $t がありません"; ok=0; fi
+  done
+  if [[ -r /dev/kvm && -w /dev/kvm ]]; then echo "  [OK] /dev/kvm 利用可"; else echo "  [NG] /dev/kvm を使えません (kvmグループに追加して再ログイン)"; ok=0; fi
+  if grep -qE 'vmx|svm' /proc/cpuinfo; then echo "  [OK] CPU仮想化支援あり"; else echo "  [NG] CPU仮想化支援なし (BIOSで有効化が必要)"; ok=0; fi
+  ovmf_code >/dev/null 2>&1 && echo "  [OK] OVMF (UEFIファームウェア)" || { echo "  [NG] OVMF なし"; ok=0; }
+  for t in socat swtpm_ioctl; do
+    if have "$t"; then echo "  [OK] $t"; else echo "  [NG] $t がありません"; ok=0; fi
+  done
+  local rdp; rdp="$(freerdp_bin 2>/dev/null || true)"
+  if [[ -z "$rdp" ]]; then echo "  [NG] FreeRDP がありません (freerdp-sdl または freerdp3-x11)"; ok=0
+  else echo "  [OK] FreeRDP: $rdp"
+    if [[ -n "${WAYLAND_DISPLAY:-}" && $rdp != sdl-* ]]; then
+      echo "  [注意] Waylandでは freerdp-sdl を推奨 (X11版だと最大化中のウィンドウを引っ張って戻せない等)"
+    fi
+  fi
+  python3 -c 'import Xlib' 2>/dev/null && echo "  [OK] python3-xlib" || echo "  [任意] python3-xlib がありません (コピーした画像を貼る・X11版FreeRDPのウィンドウ補正に使う)"
+  python3 -c 'import gi; gi.require_version("GdkPixbuf", "2.0"); from gi.repository import Gio, GdkPixbuf' 2>/dev/null \
+    && echo "  [OK] python3-gi" || echo "  [任意] python3-gi / gir1.2-gdkpixbuf-2.0 がありません (コピーした画像を貼る・通知でDockのアイコンを目立たせるのに使う)"
+  have wl-copy && echo "  [OK] wl-clipboard" || echo "  [任意] wl-clipboard がありません (ウィンドウを閉じたとき、コピーした画像をクリップボードに残すのに使う)"
+  echo "  キーボード: $(keyboard_kind)   タイムゾーン(インストール時): $(windows_timezone)   言語: $WINPOD_LANG"
+  echo "  メモリ割当: ${WINPOD_RAM}MB / CPU: ${WINPOD_CPUS}"
+  echo
+  [[ $ok == 1 ]] && info "問題は見つかりませんでした。" || warn "上の [NG] を解消してください。"
+}
+
+cmd_help() {
+  cat <<EOF
+${C_B}winpod $VERSION${C_0} - Windowsアプリ(既定はLINE)を仮想マシンの中の本物のWindowsで動かす (Wine不要・通話対応)
+
+使い方: winpod [コマンド]
+
+  setup       ISO取得・ディスク作成・無人設定の準備
+  install     Windowsを無人インストールし、アプリ(既定はLINE)まで自動導入 (画面付きで進行確認)
+  run / (なし) アプリのウィンドウを開く (Windowsは裏で画面なしで起動)
+  desktop     Windowsへ接続し直す (トラブル調査用)
+  screenshot  VMの今の画面をPNGに保存 (トラブル調査用)
+  stop        Windowsを一時停止 (次の winpod で数秒で再開できる)
+  shutdown    Windowsをシャットダウン
+  status      現在の状態を表示
+  doctor      必要なものが揃っているか診断
+  google-ime  Google日本語入力を入れ、Linux側のMozcの設定・辞書を移す (Googleの利用規約あり)
+  mics        マイクの一覧 (使うマイクを選ぶ用)
+  tune        Windowsの時刻合わせと軽量化の設定 (古いVM向け。管理者の確認が1回出る)
+  log         ログを表示
+  reset       VMを削除して作り直す (ISOは残す)
+  fetch       Windows ISO のダウンロードのみ
+  help        このヘルプ
+
+特徴:
+  - 本物のWindowsの中でLINEを動かすので、音声/ビデオ通話も使える
+  - マイク・スピーカー・クリップボードはUbuntuのものを使う
+  - root不要 (kvmグループのみ)。すべて $WINPOD_HOME 内で完結
+  - Windowsのライセンスは各自で用意する (既定の評価版ISOは期限切れで、約1時間ごとに停止する)
+
+設定 ($WINPOD_CONFIG に KEY=VALUE、または環境変数):
+  WINPOD_APP=$WINPOD_APP             動かすアプリ (今は ${APP_NAME})。line 以外は $WINPOD_APPS_DIR/<名前>.conf を用意する
+  WINPOD_RAM=$WINPOD_RAM           VMメモリ(MB)
+  WINPOD_CPUS=$WINPOD_CPUS              仮想CPU数
+  WINPOD_DISK_GB=$WINPOD_DISK_GB         ディスク(GB)
+  WINPOD_WINDOW_SIZE=$WINPOD_WINDOW_SIZE   最初に開くウィンドウの大きさ
+  WINPOD_WIN_PAGEFILE=$WINPOD_WIN_PAGEFILE       Windowsのページファイル (off で無効。変更後は winpod tune)
+  WINPOD_IME_TOGGLE_KEYS=$WINPOD_IME_TOGGLE_KEYS   日本語入力オン/オフの追加キー (lshift-tap, ctrl-colon)
+  WINPOD_MOZC_KEYS=$WINPOD_MOZC_KEYS          on: 日本語入力中の Ctrl+. / Ctrl+, をカタカナ / 英数 変換に
+  WINPOD_CLIP_IMAGE=$WINPOD_CLIP_IMAGE         on: コピーした画像(PNG)をLINEに貼れるようにする
+  WINPOD_SHARE_FOLDERS=${WINPOD_SHARE_FOLDERS:-(なし)}   Windowsに見せるフォルダ (カンマ区切り。例: ~/Downloads,~/Pictures)
+  WINPOD_KEYBOARD=$WINPOD_KEYBOARD           キーボード配列 (jp / us / 配列ID / auto)。今は $(keyboard_kind)
+  WINPOD_TIMEZONE=$WINPOD_TIMEZONE           Windowsのタイムゾーン (インストール時だけ)。今は $(windows_timezone)
+  WINPOD_ISO / WINPOD_PRODUCT_KEY / WINPOD_IMAGE_NAME   製品版Windowsを使う場合
+EOF
+}
+
+main() {
+  local cmd="${1:-run}"
+  [[ $# -gt 0 ]] && shift
+  case "$cmd" in
+    setup)            cmd_setup ;;
+    fetch)            cmd_fetch ;;
+    install)          cmd_install ;;
+    run|start)        cmd_run ;;
+    desktop)          cmd_desktop ;;
+    screenshot|shot)  cmd_screenshot "$@" ;;
+    stop|suspend)     cmd_suspend ;;
+    shutdown)         cmd_stop ;;
+    reset)            cmd_reset ;;
+    status)           cmd_status ;;
+    doctor|check)     cmd_doctor ;;
+    google-ime)       cmd_google_ime ;;
+    tune)             cmd_tune ;;
+    mics)             cmd_mics ;;
+    log|logs)         [[ -f "$LOG_FILE" ]] && "${PAGER:-less}" "$LOG_FILE" || echo "ログはまだありません。" ;;
+    help|-h|--help)   cmd_help ;;
+    version|-v|--version) echo "winpod $VERSION" ;;
+    *) cmd_help; exit 1 ;;
+  esac
+}
+
+main "$@"

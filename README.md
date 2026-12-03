@@ -1,0 +1,270 @@
+# winpod — WindowsアプリをLinuxアプリのように使うランチャー
+
+Linux（Ubuntu など）で、Windowsのアプリを**ふつうのLinuxアプリのように**使うためのツールです。
+Wineではなく、QEMU/KVM の仮想マシンで本物のWindowsを動かし、その中でアプリを動かします。
+いちばんの対象は **Windows版の公式LINEクライアント** で、設定なしでLINEが使えるようになっています（ほかのアプリは「LINE以外のアプリで使う」を参照）。
+
+> 旧名は linevm です。linevm で作ったVMと設定（`~/.local/share/linevm`、`~/.config/linevm/config`、`LINEVM_*`）は、winpod がそのまま引き継ぎます。
+
+## winpod でできること
+
+**コマンド1つで、LINEが使える状態まで全自動**
+- `winpod install` だけで、Windowsのダウンロード・インストール、LINEのインストール、リモート接続・音声・日本語入力・軽量化などの設定まで、無人で行います
+- 途中でWindowsの画面を操作する必要はありません（必要なのはLINEへのログインだけです）
+
+**LINEがLinuxのアプリとして溶け込む**
+- **LINEだけのウィンドウが1枚**出ます。Windowsのデスクトップやタスクバーは見えません
+- 移動・サイズ変更・最大化・最小化・画面端へのスナップ・Dockのアイコン・Alt+Tabは、ふつうのLinuxアプリと同じです
+- ウィンドウの大きさを変えると、中のLINEもぴったりの大きさに組み直されます（狭くしても表示が切れません）
+- **通知が来ると、DockのLINEのアイコンが目立つ**（Windowsでタスクバーのアイコンがオレンジになるのと同じ合図）。LINEのウィンドウに戻ると元に戻ります
+- 別のウィンドウで作業している間も、LINEの通知音が鳴ります
+- LINEの中で最小化や閉じるを押しても、すぐに表示し直すので「どこかに消える」ことがありません
+
+**Linuxの機器や入力をそのまま使う**
+- **通話**：Linuxのマイク・スピーカーをそのまま使います。使うマイクを指定することもできます（`winpod mics`）
+- **クリップボード共有**：Linux側とコピー＆ペーストできます。**スクリーンショットなどの画像もそのままLINEに貼れます**（FreeRDPだけではPNG画像が空になって貼れないため、winpodが補っています）
+- **ファイルの受け渡し**：設定したLinuxのフォルダ（例：`~/Downloads`）が、LINEの「ファイルを選択」や保存先からそのまま見えます。送りたいファイルを選んだり、受け取ったファイルをLinux側に保存したりできます
+- **日本語入力**：`winpod google-ime` で、**Linuxで使っているMozcの設定・ユーザー辞書・学習結果をそのままWindowsに移せます**。キーの割り当ても同じになります
+- Linuxの日本語配列と同じ「Shift+0 で ~」や、fcitx5 と同じ「左Shift単独押しで日本語入力を切り替え」なども、設定で選べます
+
+**速い・軽い**
+- `winpod stop` で一時停止すると、次は**約3秒で再開**します（Windowsの起動もLINEの起動も待ちません）。普通に起動しても約25秒です
+- Windowsは画面なしで動き、メモリは**3GB**程度で動きます。ウィジェット・Copilot・休止状態など、LINEに不要な機能は止めてあります
+- SSDへの書き込みを減らす設定（ページファイルの無効化）も選べます
+
+**つまずきやすい所は対策済み**
+自分でWindowsのVMを作ってLINEを入れるだけでは、次のような問題にぶつかります。winpod はこれらを自動で回避します。
+- RemoteApp（アプリのウィンドウだけを出す機能）は、GNOMEでは最小化・最大化・スナップで固まりやすい → LINE専用の1枚のウィンドウ方式にした
+- Windows 11 の新しいIMEは、変換候補の窓が黒いまま固まる → 安定した方式のIMEに切り替える
+- Windows Update のあとに、仮想マシンのセキュアブートが原因で起動しなくなる → 通常起動ではセキュアブートを使わない
+- LINEのマイクの使用許可が、通常の設定だけでは出ない（LINEはパッケージアプリとしても登録されるため）→ 両方に許可を出す
+- Linuxでコピーした画像（PNG）は、ディストリ版のFreeRDPではWindowsに空のデータとして渡り、貼り付けられない → コピーされた画像をPNGとBMPの両方で出し直す（Linuxのアプリは今まで通りPNGで受け取る）
+- Windowsの中ではLINEがいつも前面にあるため、Linuxで別のウィンドウを使っていてもLINEが「見られている」と判断し、通知音を鳴らさない → LINEのウィンドウから離れている間は、Windowsの中でもLINEを前面から外す
+- 一時停止から再開すると、Windowsの時計が遅れる → 接続のたびに自動で時刻を合わせる
+
+**安全・手軽**
+- root不要（`kvm` グループに入っていればよい）。すべて自分のホームディレクトリの中で完結します
+- RDP は `127.0.0.1` にだけ開き、Windowsのパスワードはインストールごとにランダムに作ります
+
+> LINE（LY Corporation）・Microsoft とは無関係の非公式ツールです。LINE本体には手を加えず、公式インストーラで入れた公式クライアントをそのまま動かします。
+
+## しくみ
+
+```
+Linux                                Windows (QEMU/KVM, 画面なし)
+┌──────────────────────┐   RDP     ┌──────────────────────────────┐
+│ FreeRDPのウィンドウ    │◀────────▶│ LINE (常に画面いっぱいに表示)   │
+│  = LINEの画面          │ 127.0.0.1 │ winpod-shell.ps1 (常駐)        │
+│ マイク/スピーカー/     │           │  - LINEを画面に合わせる         │
+│ クリップボード         │           │  - 閉じても再表示する           │
+└──────────────────────┘           └──────────────────────────────┘
+```
+
+- Windowsは画面なしで起動し、リモートデスクトップ（RDP）は `127.0.0.1` にだけ開きます
+- Linux側のウィンドウの大きさを変えると、Windows側の画面サイズも自動で合わせ、LINEをぴったりに広げます
+- Windows側の常駐スクリプトは、`winpod run` のたびに最新版へ自動で更新されます
+
+## 動作を確認した環境
+
+- Ubuntu 26.04 LTS（GNOME 50、Wayland）、QEMU 10.2、FreeRDP 3.32（SDL版）
+- 日本語版のWindows 11 と、日本語(JIS)キーボードで使っています。英語配列のキーボードやほかのタイムゾーンは設定で選べますが（「設定」を参照）、十分には試していません
+
+## 必要なもの
+
+- CPUの仮想化支援（Intel VT-x / AMD-V）と `/dev/kvm`
+- メモリ 3GB 程度の空き（VMに割り当てる量は設定で変えられます）
+- ディスク 30GB 程度の空き（ISO 約5GB + 仮想ディスク 約20GB + 一時停止中のメモリの保存分 約3GB）
+- **Windows 11 のライセンス**（下の「Windowsのライセンスについて」を参照）
+
+Debian / Ubuntu の場合:
+
+```bash
+sudo apt install qemu-system-x86 qemu-utils ovmf swtpm swtpm-tools xorriso socat curl freerdp-sdl python3-xlib python3-gi gir1.2-gdkpixbuf-2.0 wl-clipboard
+```
+
+```bash
+sudo usermod -aG kvm "$USER"
+```
+
+`kvm` グループに追加した場合は、一度ログアウトしてログインし直してください。
+
+- Wayland のデスクトップでは `freerdp-sdl` を使ってください。X11版（`freerdp3-x11`）でも動きますが、GNOMEで「最大化したウィンドウを引っ張って元に戻す」操作が効かないなど、ウィンドウ操作の一部が使えません
+- `python3-xlib`・`python3-gi`・`gir1.2-gdkpixbuf-2.0`・`wl-clipboard` は、コピーした画像をLINEに貼る機能と、通知でDockのアイコンを目立たせる機能に使います。無くてもLINEは使えます
+
+## インストール
+
+このリポジトリを clone（またはダウンロードして展開）し、そのフォルダで実行します。
+
+```bash
+./install.sh
+```
+
+```bash
+winpod doctor
+```
+
+```bash
+winpod install
+```
+
+`winpod install` を実行すると、Windows のISOをダウンロードし、Windowsのインストール、LINEのインストール、設定までを自動で行います。進み具合を見られるように、インストール中だけWindowsの画面が表示されます。終わるとWindowsは自動で停止します。
+
+インストールが終わったら、アプリメニューの「LINE (winpod)」、または次のコマンドで起動します。
+
+```bash
+winpod
+```
+
+初回はLINEにログインしてください。「自動ログイン」にチェックを入れておくと、次からはログイン不要です。
+
+## 使い方
+
+| コマンド | 内容 |
+|---|---|
+| `winpod` / `winpod run` | LINEのウィンドウを開く（Windowsが止まっていれば起動する） |
+| `winpod stop` | Windowsを一時停止する（メモリの中身を保存。次の `winpod` で数秒で再開） |
+| `winpod shutdown` | Windowsをシャットダウンする |
+| `winpod status` | 状態を表示 |
+| `winpod doctor` | 必要なものが揃っているか診断 |
+| `winpod install` | Windows と LINE を自動でインストール |
+| `winpod setup` | ISOのダウンロード・仮想ディスクの作成・無人インストールの準備だけを行う（`install` の前半） |
+| `winpod fetch` | Windows のISOのダウンロードだけを行う |
+| `winpod reset` | VMを削除して作り直す（ISOは残す） |
+| `winpod desktop` | Windowsへ接続し直す（トラブル調査用） |
+| `winpod screenshot` | VMの画面をPNGに保存（トラブル調査用） |
+| `winpod mics` | マイクの一覧（使うマイクを `WINPOD_MIC_DEVICE` で選ぶ用） |
+| `winpod google-ime` | Google日本語入力を入れ、Linux側のMozcの設定・辞書を移す（Googleの利用規約に同意して使うソフトです） |
+| `winpod tune` | 時刻合わせと軽量化の設定（古いVM向け。新しく作ったVMには最初から入っています） |
+| `winpod log` | ログを表示 |
+
+- LINEのウィンドウを閉じても、Windowsの中ではLINEが動き続けます（通知を受け取るには、ウィンドウを開いたままにしてください）
+- `WINPOD_SHARE_FOLDERS` に書いたフォルダは、Windowsの「PC」の中に「（フォルダ名） (\\tsclient)」として出ます。LINEでファイルを送るときや保存するときに選んでください
+- Ubuntuのファイラーからのドラッグ＆ドロップや、ファイルのコピー＆貼り付けでは送れません（リモートデスクトップの仕組み上、LINEが受け付けないため）
+- PCを終了するときは `winpod stop` でWindowsを一時停止してください。次に `winpod` を実行すると、Windowsの起動を待たずに数秒で戻ります
+
+## 設定
+
+`~/.config/winpod/config` に `KEY=VALUE` の形で書きます（環境変数でも指定できます）。
+
+```bash
+WINPOD_APP=line               # 動かすアプリ（「LINE以外のアプリで使う」を参照）
+WINPOD_RAM=3072               # VMのメモリ(MB)
+WINPOD_CPUS=4                 # VMのCPU数
+WINPOD_DISK_GB=64             # 仮想ディスクの大きさ(GB)
+WINPOD_WINDOW_SIZE=1000x900   # 最初に開くウィンドウの大きさ
+WINPOD_MIC_DEVICE=alsa_input.usb-...   # 使うマイク（空ならLinuxの既定。一覧は winpod mics）
+WINPOD_SPEAKER_DEVICE=alsa_output...   # 使うスピーカー（空ならLinuxの既定）
+WINPOD_KEYBOARD=auto          # キーボード配列: jp / us / Windowsの配列ID（例 0x00000407）/ auto（Linuxの設定から）
+WINPOD_TIMEZONE=auto          # Windowsのタイムゾーン名（例 "Tokyo Standard Time"）/ auto（Linuxの設定から。インストール時だけ使う）
+WINPOD_LANG=ja-JP             # Windowsの言語と地域（ISOの言語と同じにする）
+WINPOD_WIN_PAGEFILE=off       # Windowsのページファイルを無効にする（SSDへの書き込みを減らす。変更後は winpod tune）
+WINPOD_SHIFT0_TILDE=on        # Shift+0 で「~」（Linuxの日本語配列と同じ）
+WINPOD_IME_TOGGLE_KEYS=lshift-tap,ctrl-colon   # 日本語入力オン/オフの追加キー（左Shift単独押し / Ctrl+:）
+WINPOD_SHARE_FOLDERS=~/Downloads,~/Pictures   # Windowsに見せるフォルダ（カンマ区切り。「名前=パス」で表示名も指定可。次の winpod で反映）
+WINPOD_CLIP_IMAGE=on          # コピーした画像をLINEに貼れるようにする（既定で有効。python3-xlib が必要）
+WINPOD_MOZC_KEYS=on           # 日本語入力中の Ctrl+. / Ctrl+, をカタカナ / 英数 変換にする（Mozcでこの割り当てを使っている人向け）
+WINPOD_ISO=/path/to/Win11_Japanese_x64.iso   # 手元のISOを使う
+WINPOD_PRODUCT_KEY=XXXXX-XXXXX-XXXXX-XXXXX-XXXXX
+WINPOD_IMAGE_NAME="Windows 11 Pro"           # 複数エディション入りISOのとき
+```
+
+## LINE以外のアプリで使う（試験的）
+
+winpod は、LINE以外のWindowsアプリにも使えます（LINE以外での動作はまだ十分に試していません）。アプリの情報は「プロファイル」という設定ファイルに書きます（LINEのプロファイルは winpod に組み込まれています）。
+
+**アプリを増やすと、そのアプリ用のWindowsがもう1つ必要になります。** winpod は「Windowsの画面そのもの」をアプリのウィンドウとして見せる仕組みなので、1つのWindowsで動かせるアプリは1つだけです。アプリを1つ増やすごとに、次のものが要ります。
+
+- Windowsのインストール（30分ほど。自動で進みます）
+- ディスク 約20GB（Windowsの仮想ディスク。ISO（約5GB）は、`WINPOD_ISO=~/.local/share/winpod/windows11-ja.iso` のように指定すれば、LINEのものを使い回せます）
+- 同時に動かす場合は、そのぶんのメモリ（3GB程度）
+- 評価版でなければ、Windowsのライセンスがもう1つ
+
+### 手順（例：メモ帳を `notepad` という名前で使う）
+
+1. [`apps/example.conf`](apps/example.conf) を `~/.config/winpod/apps/notepad.conf` にコピーし、インストーラのURL・起動するプログラム・プロセス名などを書き換えます
+2. そのアプリ用のWindowsをインストールします（LINEのVMとは別に、`WINPOD_HOME` の場所に作られます）
+
+```bash
+WINPOD_APP=notepad WINPOD_HOME=~/.local/share/winpod-notepad winpod install
+```
+
+3. アプリメニューとDockに出します（任意）
+
+```bash
+./install.sh --app notepad メモ帳
+```
+
+4. メニューから起動するか、次のコマンドで起動します
+
+```bash
+WINPOD_APP=notepad WINPOD_HOME=~/.local/share/winpod-notepad winpod
+```
+
+### プロファイルの書き方
+
+プロファイルは `KEY="値"` の形のテキストファイルです。項目の説明は [`apps/example.conf`](apps/example.conf) にもあります。
+
+| 項目 | 必須 | 内容 | 調べ方 |
+|---|---|---|---|
+| `APP_NAME` | ○ | 表示名（ウィンドウのタイトルやメッセージに使う） | 好きな名前 |
+| `APP_LAUNCHER` | ○ | 起動するプログラムのパス。`%LOCALAPPDATA%` などWindowsの環境変数が使える | アプリのショートカットを右クリック →「プロパティ」の「リンク先」 |
+| `APP_PROCESS` | ○ | プロセス名（`.exe` を除く。複数ならカンマ区切り） | Windowsのタスク マネージャーの「詳細」タブの名前 |
+| `APP_INSTALLER_URL` |  | インストーラのダウンロードURL（Windowsに最初から入っているアプリなら空） | アプリの公式サイトのダウンロードリンク。ダウンローダーではなく、インストーラ本体のURLが確実 |
+| `APP_INSTALLER_ARGS` |  | 無人インストールの引数 | インストーラの種類による。NSIS製は `/S`、Inno Setup製は `/VERYSILENT /SUPPRESSMSGBOXES`、MSI（URLが `.msi`）は `/qn`（自動で `msiexec /i` で実行します）。公式の説明があればそれに従う |
+| `APP_WINDOW_TITLE` |  | 画面に合わせるメインのウィンドウのタイトル。空なら、タイトルのあるウィンドウのうち一番大きいもの | ポップアップまで画面いっぱいになってしまうときに、メインのウィンドウのタイトルを書く |
+| `APP_FIT` |  | `always` / `once` / `off`（下を参照） | |
+| `APP_APPX` |  | ストアアプリ（パッケージアプリ）としても登録されるアプリの、マイク・カメラの許可を出すパッケージ名（例：`*LINE*`） | PowerShell で `Get-AppxPackage` の一覧に出る名前 |
+| `APP_STOP_PROCESSES` |  | `winpod google-ime` の後に再起動するプロセス（空なら `APP_PROCESS`） | |
+
+値を調べるには、`winpod desktop` でWindowsのデスクトップ全体を開くと、タスク マネージャーやエクスプローラーを使えて便利です。無人インストールがうまくいかなかったときは、インストーラがWindowsのデスクトップに置かれるので、`winpod desktop` から手動でインストールできます。
+
+### そのほか
+
+- `winpod stop` などのほかのコマンドも、同じく `WINPOD_APP` と `WINPOD_HOME` を付けて実行します（メニュー項目の右クリックからも、一時停止・シャットダウンができます）
+- ウィンドウの合わせ方は、プロファイルの `APP_FIT` で選べます。`always`（いつも画面いっぱい。LINEの既定）、`once`（最初に1回だけ合わせ、後は自分で動かす）、`off`（合わせない）
+
+## Windowsのライセンスについて
+
+- 既定では、Microsoftが無償で公開している **Windows 11 Enterprise LTSC 評価版（日本語）** を使います。ただしこの評価版は**すでに期限切れ**で、Windowsが約1時間ごとに自動でシャットダウンします。お試し用と考えてください
+- 常用するには、**Windows 11 Pro** のライセンスを用意し、Microsoft公式サイトの日本語ISOとプロダクトキーを上の設定に書いてから `winpod install` を実行してください
+- **Windows 11 Home は使えません**（リモートデスクトップで接続される側になれないため）
+
+## データの場所
+
+| 場所 | 中身 |
+|---|---|
+| `~/.local/share/winpod/` | 仮想ディスク・ISO・ログなど（ここを消すとVMごと消えます） |
+| `~/.local/share/winpod/winpass` | VM内のWindowsアカウントのパスワード（インストールごとにランダム生成、本人のみ読み取り可） |
+| `~/.local/share/winpod/share/` | Windowsから `\\tsclient\winpod` として見えるフォルダ（常駐スクリプトの更新用） |
+| `~/.config/winpod/config` | 設定 |
+
+## うまく動かないとき
+
+- **ウィンドウが枠だけ・真っ黒**：もう一度 `winpod` を実行して接続し直してください
+- **Windowsが起動しない**：`winpod screenshot` で画面を確認できます。`winpod log` でログも見られます
+- **音が出ない・マイクが使えない**：LINEの 設定 → 通話 で、スピーカーとマイクが「リモート オーディオ」になっているか確認してください
+- **LINEで貼り付けや右クリックのメニューが効かない**：Ubuntuのファイラーでファイルをコピーした直後だと、クリップボードの中身がLINEの受け付けない形になっています。文字や画像をコピーし直してください
+- **Windows Update のあとに起動しなくなった**：通常起動ではセキュアブートを使わない設定にしてあるので、`winpod shutdown` のあと `winpod` で起動し直してください（`winpod stop` は一時停止なので、起動し直しにはなりません）
+- **キーボードの記号がずれる**：`WINPOD_KEYBOARD` で配列（`jp` / `us` など）を指定して、`winpod` でウィンドウを開き直してください
+
+## セキュリティについて
+
+- RDP は `127.0.0.1` にだけ開くため、ネットワークの外からは接続できません
+- VM内のWindowsアカウントのパスワードはインストールごとにランダムに作られ、本人だけが読めるファイルに保存されます（同じPCの別のユーザーから接続されないようにするため）。FreeRDPにはコマンドの引数ではなく、本人しか読めない環境変数で渡します
+- Windowsとの共有フォルダは、既定では `~/.local/share/winpod/share/` だけです。`WINPOD_SHARE_FOLDERS` に書いたフォルダは、Windows（とLINE）から読み書きできるようになります。ホーム全体ではなく、必要なフォルダだけを書いてください
+
+## アンインストール
+
+```bash
+winpod shutdown
+```
+
+```bash
+./install.sh --uninstall
+```
+
+これでコマンドとメニュー項目が消えます。Windowsとそのデータ（仮想ディスクなど）も消す場合は、`~/.local/share/winpod`（LINE以外のアプリは `~/.local/share/winpod-<名前>`）を削除してください。設定は `~/.config/winpod` にあります。
+
+## ライセンス
+
+[MIT License](LICENSE)

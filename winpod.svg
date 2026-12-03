@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- linevm: 仮想マシンの画面 + 会話の点。LINEのロゴとは色・形を変えている -->
+  <rect width="64" height="64" rx="12" fill="#33415c"/>
+  <rect x="10" y="13" width="44" height="31" rx="4" fill="none" stroke="#e9ecef" stroke-width="3.5"/>
+  <path d="M26 44l-3 8h18l-3-8" fill="#e9ecef"/>
+  <circle cx="24" cy="28.5" r="3" fill="#ffd166"/>
+  <circle cx="32" cy="28.5" r="3" fill="#ffd166"/>
+  <circle cx="40" cy="28.5" r="3" fill="#ffd166"/>
+</svg>
