@@ -410,6 +410,20 @@ public static class LvKey {
     return "focuswnd=" + target + " ime=" + (ime == IntPtr.Zero ? "none" : (r1 != IntPtr.Zero ? "on" : "off")) + " conv=0x" + r2.ToInt64().ToString("X")
       + " hkl=0x" + GetKeyboardLayout(tid).ToInt64().ToString("X") + " down=[" + down.ToString().Trim() + "]";
   }
+  // 押されたままになっている修飾キー (Alt/Ctrl/Shift/Windowsキー) を離す。離したキーの名前を返す。
+  // Linux側で Alt+Tab などでウィンドウを切り替えると、押したことだけがWindowsに届き、離したことが届かないことがある
+  public static string ReleaseStuck() {
+    int[] vks = { 0xA4, 0xA5, 0xA2, 0xA3, 0xA0, 0xA1, 0x5B, 0x5C };
+    string[] nm = { "LAlt", "RAlt", "LCtrl", "RCtrl", "LShift", "RShift", "LWin", "RWin" };
+    var done = new StringBuilder();
+    for (int i = 0; i < vks.Length; i++) {
+      if (!Down(vks[i])) continue;
+      bool ext = vks[i] == 0xA5 || vks[i] == 0xA3 || vks[i] == 0x5B || vks[i] == 0x5C;
+      keybd_event((byte)vks[i], 0, 2u | (ext ? 1u : 0u), Mark);   // KEYEVENTF_KEYUP (| EXTENDEDKEY)
+      done.Append(nm[i] + " ");
+    }
+    return done.ToString().Trim();
+  }
   static void Tap(byte vk) { keybd_event(vk, 0, 0, Mark); keybd_event(vk, 0, 2, Mark); }
   static void ToggleIme() {
     ThreadPool.QueueUserWorkItem(_ => {
@@ -600,7 +614,7 @@ function Read-Keys {
 # (Linux側の winpod が、FreeRDPのウィンドウのフォーカスを focus.txt に 1/0 で書く)
 $focus = '1'; $lastFg = [IntPtr]::Zero; $focusSince = Get-Date; $awayRetry = [datetime]::MinValue
 # 調査用: フォーカスの出入りと、そのときの日本語入力・キーの状態を focuslog.txt に残す (直近300行)
-$logAfter = [datetime]::MaxValue
+$logAfter = [datetime]::MaxValue; $releaseAt = [datetime]::MaxValue
 function Log-Focus($what) {
   $f = '\\tsclient\winpod\focuslog.txt'
   $line = (Get-Date -Format 'HH:mm:ss.fff') + " $what fg=" + [LvW]::FgName() + " " + [LvKey]::State()
@@ -608,6 +622,11 @@ function Log-Focus($what) {
   if ((Get-Item $f).Length -gt 60000) { Set-Content $f (Get-Content $f | Select-Object -Last 300) }
 }
 function Sync-Focus($main) {
+  # ウィンドウに戻って少ししても押されたままの修飾キーは、取り残されたものなので離す
+  if ((Get-Date) -gt $script:releaseAt) {
+    $script:releaseAt = [datetime]::MaxValue
+    $rel = [LvKey]::ReleaseStuck(); if ($rel) { Log-Focus "released stuck keys: $rel" }
+  }
   if ((Get-Date) -gt $script:logAfter) { $script:logAfter = [datetime]::MaxValue; Log-Focus "focus=$script:focus after" }
   $f = Get-Content '\\tsclient\winpod\focus.txt' -TotalCount 1
   if (-not $f) { return }
@@ -621,6 +640,7 @@ function Sync-Focus($main) {
   }
   $script:focus = $f; $script:focusSince = Get-Date
   Log-Focus "focus=$f before"; $script:logAfter = (Get-Date).AddSeconds(1)
+  if ($f -eq '1') { $script:releaseAt = (Get-Date).AddMilliseconds(600) }
   if ($f -eq '0') {
     $script:lastFg = [LvW]::GetForegroundWindow()
     [LvW]::Activate([LvW]::GetShellWindow())                          # デスクトップを前面に (LINEの後ろにあるので見た目は変わらない)
