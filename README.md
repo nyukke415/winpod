@@ -169,7 +169,7 @@ winpod
 | `winpod setup` | ISOのダウンロード・仮想ディスクの作成・無人インストールの準備だけを行う（`install` の前半） |
 | `winpod fetch` | Windows のISOのダウンロードだけを行う |
 | `winpod reset` | VMを削除して作り直す（ISOは残す） |
-| `winpod desktop` | Windowsへ接続し直す（トラブル調査用） |
+| `winpod desktop` | Windowsのデスクトップ全体を開く（トラブル調査や、アプリの設定を調べるとき用） |
 | `winpod screenshot` | VMの画面をPNGに保存（トラブル調査用） |
 | `winpod mics` | マイクの一覧（使うマイクを `WINPOD_MIC_DEVICE` で選ぶ用） |
 | `winpod google-ime` | Google日本語入力を入れ、Linux側のMozcの設定・辞書を移す（Googleの利用規約に同意して使うソフトです） |
@@ -200,7 +200,7 @@ WINPOD_WIN_PAGEFILE=off       # Windowsのページファイルを無効にす�
 WINPOD_SHIFT0_TILDE=on        # Shift+0 で「~」（Linuxの日本語配列と同じ）
 WINPOD_IME_TOGGLE_KEYS=lshift-tap,ctrl-colon   # 日本語入力オン/オフの追加キー（左Shift単独押し / Ctrl+:）
 WINPOD_SHARE_FOLDERS=~/Downloads,~/Pictures   # Windowsに見せるフォルダ（カンマ区切り。「名前=パス」で表示名も指定可。次の winpod で反映）
-WINPOD_CLIP_IMAGE=on          # コピーした画像をLINEに貼れるようにする（既定で有効。python3-xlib が必要）
+WINPOD_CLIP_IMAGE=on          # コピーした画像をLINEに貼れるようにする（既定で有効。python3-xlib と python3-gi が必要）
 WINPOD_MOZC_KEYS=on           # 日本語入力中の Ctrl+. / Ctrl+, をカタカナ / 英数 変換にする（Mozcでこの割り当てを使っている人向け）
 WINPOD_ISO=/path/to/Win11_Japanese_x64.iso   # 手元のISOを使う
 WINPOD_PRODUCT_KEY=XXXXX-XXXXX-XXXXX-XXXXX-XXXXX
@@ -276,6 +276,7 @@ WINPOD_APP=notepad WINPOD_HOME=~/.local/share/winpod-notepad winpod
 | `~/.local/share/winpod/winpass` | VM内のWindowsアカウントのパスワード（インストールごとにランダム生成、本人のみ読み取り可） |
 | `~/.local/share/winpod/share/` | Windowsから `\\tsclient\winpod` として見えるフォルダ（常駐スクリプトの更新用） |
 | `~/.config/winpod/config` | 設定 |
+| `~/.config/winpod/apps/` | LINE以外のアプリのプロファイル |
 
 ## うまく動かないとき
 
