@@ -438,7 +438,8 @@ using System; using System.Threading; using System.Runtime.InteropServices; usin
 public class LvFlash : NativeWindow {
   [DllImport("user32.dll")] static extern bool RegisterShellHookWindow(IntPtr h);
   [DllImport("user32.dll")] static extern uint RegisterWindowMessage(string s);
-  static uint msg; public static int Count; public static IntPtr Last;
+  static uint msg; public static int Count; public static IntPtr Last; public static bool Registered;
+  static LvFlash keep;   // 参照を持ち続ける (持たないと、しばらくしてGCに回収され、窓が消えて通知を受け取れなくなる)
   protected override void WndProc(ref Message m) {
     // HSHELL_FLASH (0x8006): どれかのウィンドウが FlashWindow で点滅した
     if (msg != 0 && m.Msg == (int)msg && m.WParam.ToInt64() == 0x8006) { Last = m.LParam; Interlocked.Increment(ref Count); }
@@ -446,8 +447,8 @@ public class LvFlash : NativeWindow {
   }
   public static void Start() {
     var t = new Thread(() => {
-      var w = new LvFlash(); w.CreateHandle(new CreateParams());
-      msg = RegisterWindowMessage("SHELLHOOK"); RegisterShellHookWindow(w.Handle);
+      var w = new LvFlash(); keep = w; w.CreateHandle(new CreateParams());
+      msg = RegisterWindowMessage("SHELLHOOK"); Registered = RegisterShellHookWindow(w.Handle);
       Application.Run();
     });
     t.IsBackground = true; t.SetApartmentState(ApartmentState.STA); t.Start();
@@ -587,13 +588,15 @@ function Sync-Focus($main) {
     if ($h) { [LvW]::Activate($h) }                                               # 戻ってきたら、離れる前のLINEの窓を前面に
   }
 }
-$flashSeen = 0
+$flashSeen = 0; $flashHwnd = [IntPtr]::Zero
 if ([LvFlash] -as [type]) { [LvFlash]::Start() }
 Update-Self
 Read-App
 Read-Keys
 [LvW]::DesktopColor(0xFFFFFF)
 reg.exe add 'HKCU\Control Panel\Colors' /v Background /t REG_SZ /d '255 255 255' /f | Out-Null
+# 通話中に、ほかの音(LINEの通知音など)を自動で小さくしない (Windowsの既定は「80%小さくする」)
+reg.exe add 'HKCU\Software\Microsoft\Multimedia\Audio' /v UserDuckingPreference /t REG_DWORD /d 3 /f | Out-Null
 Start-Line
 $n = 0
 while ($true) {
@@ -634,16 +637,20 @@ while ($true) {
   }
   $n++
   Sync-Focus $h
+  # 通知(ウィンドウの点滅)を Linux側に伝える。どのアプリかも書き、Linux側はそのアプリのDockのアイコンを目立たせる。
+  # 点滅したウィンドウが前面に来たら(=見た)、元に戻すよう伝える (通話中に別の人から届いた場合なども、見るまで目立たせる)
   if (([LvFlash] -as [type]) -and [LvFlash]::Count -ne $flashSeen) {
-    $flashSeen = [LvFlash]::Count
-    # どのアプリが通知したかも書く (Linux側で、そのアプリのDockのアイコンを目立たせる)
-    Set-Content '\\tsclient\winpod\attention.txt' ("" + [DateTime]::Now.Ticks + " " + [LvW]::ProcName([LvFlash]::Last))
+    $flashSeen = [LvFlash]::Count; $flashHwnd = [LvFlash]::Last
+    Set-Content '\\tsclient\winpod\attention.txt' ("" + [DateTime]::Now.Ticks + " " + [LvW]::ProcName($flashHwnd) + " flash")
+  } elseif ($flashHwnd -ne [IntPtr]::Zero -and [LvW]::GetForegroundWindow() -eq $flashHwnd) {
+    Set-Content '\\tsclient\winpod\attention.txt' ("" + [DateTime]::Now.Ticks + " " + [LvW]::ProcName($flashHwnd) + " clear")
+    $flashHwnd = [IntPtr]::Zero
   }
   if (($n % 4) -eq 0) { Read-App }
   if (($n % 40) -eq 0) { Update-Self; Run-Tasks; Read-Keys }
   if (($n % 12) -eq 0 -and (Test-Path '\\tsclient\winpod')) {
     # 状態をLinux側に書き出す (winpod の不具合調査用。画面とLINEの大きさだけ)
-    $st = @("time " + (Get-Date -Format 'HH:mm:ss'), "screen " + [LvW]::Screen(), "ver " + $ver, "tasks " + $taskInfo, ("keys tilde={0} lshift={1} colon={2} mozc={3}" -f [LvKey]::Shift0Tilde, [LvKey]::LShiftTap, [LvKey]::CtrlColon, [LvKey]::MozcKeys), ("flash=" + [bool]([LvFlash] -as [type]) + " focus=" + $focus + " fg=" + [LvW]::FgName()), ("app=" + $appProcs[0] + " launcher=" + [bool](Test-Path $launcher)))
+    $st = @("time " + (Get-Date -Format 'HH:mm:ss'), "screen " + [LvW]::Screen(), "ver " + $ver, "tasks " + $taskInfo, ("keys tilde={0} lshift={1} colon={2} mozc={3}" -f [LvKey]::Shift0Tilde, [LvKey]::LShiftTap, [LvKey]::CtrlColon, [LvKey]::MozcKeys), ("flash=" + [bool]([LvFlash] -as [type]) + "/" + [LvFlash]::Registered + "/" + [LvFlash]::Count + " focus=" + $focus + " fg=" + [LvW]::FgName()), ("app=" + $appProcs[0] + " launcher=" + [bool](Test-Path $launcher)))
     foreach ($tp in $taskProcs) {
       $e = (Get-Content $tp[2] -Raw -ErrorAction SilentlyContinue); if ($e) { $e = $e.Substring(0, [Math]::Min(300, $e.Length)) -replace "\s+", ' ' }
       $st += "task " + $tp[0] + " exited=" + $tp[1].HasExited + " code=" + $tp[1].ExitCode + " err=" + $e
@@ -1502,23 +1509,22 @@ def read(name):
     try:
         with open(os.path.join(share, name)) as f: return f.read().strip()
     except OSError: return ''
-seen, urgent, others = read('attention.txt'), False, set()
+# attention.txt: "<時刻> <プロセス名> flash|clear"。flash で目立たせ、点滅したウィンドウが前面に来た(clear)ら戻す
+seen, lit = read('attention.txt'), set()
 while True:
     try: os.kill(pid, 0)
     except OSError: break
-    a, focused = read('attention.txt'), read('focus.txt') != '0'
+    a = read('attention.txt')
     if a != seen:
         seen = a
         parts = a.split()
         desk = procmap.get(parts[1].lower(), desktop_id) if len(parts) > 1 else desktop_id
-        if desk != desktop_id:
-            # 後ろで動いている別のアプリ(例: メモ帳を表示中のLINE)の通知は、見ていても目立たせる
-            if desk not in others: set_urgent(True, desk); others.add(desk)
-        elif not focused and not urgent: set_urgent(True); urgent = True
-    if focused and urgent: set_urgent(False); urgent = False
+        if len(parts) > 2 and parts[2] == 'clear':
+            if desk in lit: set_urgent(False, desk); lit.discard(desk)
+        else:
+            set_urgent(True, desk); lit.add(desk)
     time.sleep(1)
-if urgent: set_urgent(False)
-for desk in others: set_urgent(False, desk)
+for desk in lit: set_urgent(False, desk)
 EOF
   disown
 }

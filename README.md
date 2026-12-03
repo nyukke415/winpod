@@ -303,6 +303,7 @@ WINPOD_APP=notepad WINPOD_HOME=~/.local/share/winpod-notepad winpod install
 - **ウィンドウが枠だけ・真っ黒**：もう一度 `winpod` を実行して接続し直してください
 - **Windowsが起動しない**：`winpod screenshot` で画面を確認できます。`winpod log` でログも見られます
 - **音が出ない・マイクが使えない**：LINEの 設定 → 通話 で、スピーカーとマイクが「リモート オーディオ」になっているか確認してください
+- **LINEの音が小さい**：Windows側の音量はすべて最大になっています。Linuxの「設定」→「サウンド」で、出力の音量と、アプリごとの音量の「FreeRDP」を上げてください。通話中にほかの音が小さくなるWindowsの機能は、winpod が切ってあります
 - **LINEで貼り付けや右クリックのメニューが効かない**：Linuxのファイラーでファイルをコピーした直後だと、クリップボードの中身がLINEの受け付けない形になっています。文字や画像をコピーし直してください
 - **Windows Update のあとに起動しなくなった**：通常起動ではセキュアブートを使わない設定にしてあるので、`winpod shutdown` のあと `winpod` で起動し直してください（`winpod stop` は一時停止なので、起動し直しにはなりません）
 - **キーボードの記号がずれる**：`WINPOD_KEYBOARD` で配列（`jp` / `us` など）を指定して、`winpod` でウィンドウを開き直してください
