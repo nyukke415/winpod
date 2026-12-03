@@ -175,7 +175,7 @@ winpod
 | `winpod add <名前>` | このWindowsにアプリを追加で入れる（「LINE以外のアプリで使う」を参照） |
 | `winpod google-ime` | Google日本語入力を入れ、Linux側のMozcの設定・辞書を移す（Googleの利用規約に同意して使うソフトです） |
 | `winpod tune` | 時刻合わせと軽量化の設定（古いVM向け。新しく作ったVMには最初から入っています） |
-| `winpod log` | ログを表示 |
+| `winpod log` | ログを表示（`winpod log focus` でフォーカスの出入りと日本語入力の状態、`winpod log status` でWindows側の状態） |
 
 - LINEのウィンドウを閉じても、Windowsの中ではLINEが動き続けます（通知を受け取るには、ウィンドウを開いたままにしてください）
 - `WINPOD_SHARE_FOLDERS` に書いたフォルダは、Windowsの「PC」の中に「（フォルダ名） (\\tsclient)」として出ます。LINEでファイルを送るときや保存するときに選んでください
@@ -292,7 +292,8 @@ WINPOD_APP=notepad WINPOD_HOME=~/.local/share/winpod-notepad winpod install
 
 | 場所 | 中身 |
 |---|---|
-| `~/.local/share/winpod/` | 仮想ディスク・ISO・ログなど（ここを消すとVMごと消えます） |
+| `~/.local/share/winpod/` | 仮想ディスク・ISOなど（ここを消すとVMごと消えます） |
+| `/run/user/<ユーザー番号>/winpod/` | ログと、Windows側の状態（メモリ上に置くので、SSDに書き込まず、ログアウトや再起動で消えます） |
 | `~/.local/share/winpod/winpass` | VM内のWindowsアカウントのパスワード（インストールごとにランダム生成、本人のみ読み取り可） |
 | `~/.local/share/winpod/share/` | Windowsから `\\tsclient\winpod` として見えるフォルダ（常駐スクリプトの更新用） |
 | `~/.config/winpod/config` | 設定 |

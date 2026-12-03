@@ -145,11 +145,24 @@ TPM_DIR="$WINPOD_HOME/tpm"
 TPM_SOCK="$WINPOD_HOME/tpm/swtpm-sock"
 MON_SOCK="$WINPOD_HOME/qmp-sock"
 PID_FILE="$WINPOD_HOME/qemu.pid"
-LOG_FILE="$WINPOD_HOME/winpod.log"
+# ログと、Windowsが数秒ごとに書く状態のファイルは、メモリ上の置き場所 (XDG_RUNTIME_DIR。本人だけが読め、
+# ログアウトや再起動で消える) に置く。調べたいときに見られ、SSDへの書き込みも増やさない
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/winpod-$(id -u)}/${WINPOD_HOME##*/}"
+LOG_FILE="$RUNTIME_DIR/winpod.log"
 INSTALLED_STAMP="$WINPOD_HOME/.installed"
 STATE_FILE="$WINPOD_HOME/suspend.state"   # 一時停止したVMのメモリの中身 (再開すると削除)
 STATE_SIG="$WINPOD_HOME/suspend.sig"       # 一時停止したときの起動引数 (違う引数では再開できない)
 SHARE_DIR="$WINPOD_HOME/share"   # Windowsに \\tsclient\winpod として見せる (シェル更新用)
+( umask 077; mkdir -p "$RUNTIME_DIR" ) 2>/dev/null || true
+# Windows側が書く状態・ログのファイルを、共有フォルダからメモリ上の置き場所へのリンクにする
+RUNTIME_FILES="status.txt focus.txt focuslog.txt attention.txt add.log google-ime.log tune.log"
+link_runtime_files() {
+  local f; mkdir -p "$SHARE_DIR"
+  for f in $RUNTIME_FILES; do
+    [[ -L $SHARE_DIR/$f && $(readlink "$SHARE_DIR/$f") == "$RUNTIME_DIR/$f" ]] && continue
+    rm -f "$SHARE_DIR/$f"; ln -s "$RUNTIME_DIR/$f" "$SHARE_DIR/$f"
+  done
+}
 
 # ---------------------------------------------------------------------------
 # ユーティリティ
@@ -378,6 +391,25 @@ public static class LvKey {
     IntPtr r; if (SendMessageTimeout(ime, 0x283, (IntPtr)5, IntPtr.Zero, 2, 50, out r) == IntPtr.Zero) return false;
     return r != IntPtr.Zero;
   }
+  [DllImport("user32.dll")] static extern IntPtr GetKeyboardLayout(uint tid);
+  // 調査用: 前面のウィンドウの日本語入力・キーボードの状態 (押されたままのキーがあれば名前を出す)
+  public static string State() {
+    IntPtr fg = GetForegroundWindow();
+    uint tid = GetWindowThreadProcessId(fg, IntPtr.Zero);
+    var g = new GTI(); g.size = Marshal.SizeOf(typeof(GTI));
+    IntPtr target = GetGUIThreadInfo(tid, ref g) && g.focus != IntPtr.Zero ? g.focus : fg;
+    IntPtr ime = ImmGetDefaultIMEWnd(target), r1 = IntPtr.Zero, r2 = IntPtr.Zero;
+    if (ime != IntPtr.Zero) {
+      SendMessageTimeout(ime, 0x283, (IntPtr)5, IntPtr.Zero, 2, 50, out r1);   // IMC_GETOPENSTATUS
+      SendMessageTimeout(ime, 0x283, (IntPtr)1, IntPtr.Zero, 2, 50, out r2);   // IMC_GETCONVERSIONMODE
+    }
+    var down = new StringBuilder();
+    int[] vks = { 0x10, 0x11, 0x12, 0x5B, 0x5C, 0x15, 0x19, 0xF0, 0xF2, 0xF3, 0xF4 };
+    string[] nm = { "Shift", "Ctrl", "Alt", "LWin", "RWin", "Kana", "Kanji", "CapsEisu", "KataHira", "Zenkaku", "Hankaku" };
+    for (int i = 0; i < vks.Length; i++) if (Down(vks[i])) down.Append(nm[i] + " ");
+    return "focuswnd=" + target + " ime=" + (ime == IntPtr.Zero ? "none" : (r1 != IntPtr.Zero ? "on" : "off")) + " conv=0x" + r2.ToInt64().ToString("X")
+      + " hkl=0x" + GetKeyboardLayout(tid).ToInt64().ToString("X") + " down=[" + down.ToString().Trim() + "]";
+  }
   static void Tap(byte vk) { keybd_event(vk, 0, 0, Mark); keybd_event(vk, 0, 2, Mark); }
   static void ToggleIme() {
     ThreadPool.QueueUserWorkItem(_ => {
@@ -567,7 +599,16 @@ function Read-Keys {
 # Windowsの中ではLINEが唯一の窓でずっと前面にあるため、LINEが「見られている」と思って通知音を鳴らさないため。
 # (Linux側の winpod が、FreeRDPのウィンドウのフォーカスを focus.txt に 1/0 で書く)
 $focus = '1'; $lastFg = [IntPtr]::Zero; $focusSince = Get-Date; $awayRetry = [datetime]::MinValue
+# 調査用: フォーカスの出入りと、そのときの日本語入力・キーの状態を focuslog.txt に残す (直近300行)
+$logAfter = [datetime]::MaxValue
+function Log-Focus($what) {
+  $f = '\\tsclient\winpod\focuslog.txt'
+  $line = (Get-Date -Format 'HH:mm:ss.fff') + " $what fg=" + [LvW]::FgName() + " " + [LvKey]::State()
+  Add-Content $f $line
+  if ((Get-Item $f).Length -gt 60000) { Set-Content $f (Get-Content $f | Select-Object -Last 300) }
+}
 function Sync-Focus($main) {
+  if ((Get-Date) -gt $script:logAfter) { $script:logAfter = [datetime]::MaxValue; Log-Focus "focus=$script:focus after" }
   $f = Get-Content '\\tsclient\winpod\focus.txt' -TotalCount 1
   if (-not $f) { return }
   if ($f -eq $script:focus) {
@@ -579,6 +620,7 @@ function Sync-Focus($main) {
     return
   }
   $script:focus = $f; $script:focusSince = Get-Date
+  Log-Focus "focus=$f before"; $script:logAfter = (Get-Date).AddSeconds(1)
   if ($f -eq '0') {
     $script:lastFg = [LvW]::GetForegroundWindow()
     [LvW]::Activate([LvW]::GetShellWindow())                          # デスクトップを前面に (LINEの後ろにあるので見た目は変わらない)
@@ -1594,7 +1636,7 @@ cmd_run() {
     pkill -9 -f -- "$pat" 2>/dev/null || true; sleep 0.5
   fi
   # Windows側のLINE専用シェルの最新版を共有フォルダに置く (シェルが自動で入れ替える)
-  mkdir -p "$SHARE_DIR"; winpod_shell_ps1 >"$SHARE_DIR/winpod-shell.ps1"
+  mkdir -p "$SHARE_DIR"; link_runtime_files; winpod_shell_ps1 >"$SHARE_DIR/winpod-shell.ps1"
   # linevm で作ったVM: 古い常駐スクリプトが探す名前でも置き、共有フォルダも旧名で見せる (新しい版に入れ替わるまで)
   local -a legacy=()
   if (( WINPOD_LEGACY )); then cp "$SHARE_DIR/winpod-shell.ps1" "$SHARE_DIR/linevm-shell.ps1"; legacy=("/drive:linevm,$SHARE_DIR"); fi
@@ -1615,7 +1657,7 @@ cmd_run() {
     [[ -z ${WLOG_FILTER:-} ]] && keepdebug=0
     env+=("WLOG_FILTER=${WLOG_FILTER:+$WLOG_FILTER,}com.freerdp.client.SDL:DEBUG")
   else
-    rm -f "$SHARE_DIR/focus.txt"
+    rm -f "$RUNTIME_DIR/focus.txt"
   fi
   # パイプへの出力はまとめて送られる(フォーカスの知らせが遅れる)ので、stdbuf で1行ずつ送らせる
   local -a linebuf=(); have stdbuf && linebuf=(stdbuf -oL -eL)
@@ -1674,7 +1716,7 @@ cmd_tune() {
   mkdir -p "$SHARE_DIR/tasks"
   windows_tuning_ps1 >"$SHARE_DIR/tune-admin.ps1"
   printf '%s' "$WINPOD_WIN_PAGEFILE" >"$SHARE_DIR/tune-pagefile.txt"
-  rm -f "$SHARE_DIR/tune.log"
+  link_runtime_files; rm -f "$RUNTIME_DIR/tune.log"
   {
     printf '\xEF\xBB\xBF'
     echo "# 実行要求: $(date '+%F %T')"
@@ -1786,7 +1828,7 @@ cmd_google_ime() {
   done
   if [[ $n -gt 0 ]]; then info "Mozc の設定・辞書を移します: $src ($n 個)"
   else warn "Mozc の設定が見つからないので、Google日本語入力を入れるだけにします。"; fi
-  rm -f "$SHARE_DIR/google-ime.log"
+  link_runtime_files; rm -f "$RUNTIME_DIR/google-ime.log"
   {
   printf '\xEF\xBB\xBF'   # 日本語を含むので UTF-8 の BOM を付ける (無いとWindows PowerShell 5.1が文字化けして読む)
   echo "# 実行要求: $(date '+%F %T')   (内容が変わると、Windows側でもう一度実行される)"
@@ -1879,7 +1921,7 @@ cmd_add() {
   local shown="$WINPOD_APP"
   WINPOD_APP="$name"; load_app_profile; require_app
   local add_name="$APP_NAME"
-  mkdir -p "$SHARE_DIR/tasks"; rm -f "$SHARE_DIR/add.log"
+  mkdir -p "$SHARE_DIR/tasks"; link_runtime_files; rm -f "$RUNTIME_DIR/add.log"
   {
   printf '\xEF\xBB\xBF'
   echo "# 実行要求: $(date '+%F %T')"
@@ -1939,6 +1981,14 @@ PS1
     sleep 2
   done
   die "時間内に終わりませんでした。ログ: $SHARE_DIR/add.log"
+}
+
+# ログを見る: winpod log (FreeRDP・補助) / winpod log focus (フォーカスの出入りと日本語入力の状態) / winpod log status
+cmd_log() {
+  local f="$LOG_FILE"
+  case "${1:-}" in focus) f="$RUNTIME_DIR/focuslog.txt" ;; status) f="$RUNTIME_DIR/status.txt" ;; esac
+  echo "ログの場所: $RUNTIME_DIR (メモリ上。ログアウト・再起動で消えます)" >&2
+  [[ -f $f ]] && "${PAGER:-less}" "$f" || echo "まだありません: $f"
 }
 
 # マイクの一覧 (WINPOD_MIC_DEVICE に書く名前を調べる用)
@@ -2059,7 +2109,7 @@ ${C_B}winpod $VERSION${C_0} - Windowsアプリ(既定はLINE)を仮想マシン�
   google-ime  Google日本語入力を入れ、Linux側のMozcの設定・辞書を移す (Googleの利用規約あり)
   mics        マイクの一覧 (使うマイクを選ぶ用)
   tune        Windowsの時刻合わせと軽量化の設定 (古いVM向け。管理者の確認が1回出る)
-  log         ログを表示
+  log         ログを表示 (log focus: フォーカスと日本語入力の状態 / log status: Windows側の状態)
   reset       VMを削除して作り直す (ISOは残す)
   fetch       Windows ISO のダウンロードのみ
   help        このヘルプ
@@ -2106,7 +2156,7 @@ main() {
     add)              cmd_add "$@" ;;
     tune)             cmd_tune ;;
     mics)             cmd_mics ;;
-    log|logs)         [[ -f "$LOG_FILE" ]] && "${PAGER:-less}" "$LOG_FILE" || echo "ログはまだありません。" ;;
+    log|logs)         cmd_log "$@" ;;
     help|-h|--help)   cmd_help ;;
     version|-v|--version) echo "winpod $VERSION" ;;
     *) cmd_help; exit 1 ;;
