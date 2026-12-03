@@ -2,7 +2,7 @@
 # winpod - Windowsアプリ(既定はLINE)を、本物のWindowsを動かす仮想マシンでLinuxアプリのように使うランチャー (旧名 linevm)
 #
 # Wineと違い、QEMU/KVM上で本物のWindowsを動かし、その中にLINEを入れる。
-# Ubuntu側にはLINEだけを映したウィンドウが1枚出る (マイク・スピーカー・クリップボードはUbuntuのものを使う)。
+# Linux側にはLINEだけを映したウィンドウが1枚出る (マイク・スピーカー・クリップボードはLinuxのものを使う)。
 # 本物のWindowsなので、LINEはそのまま動き、音声/ビデオ通話も使える。
 # root権限は不要 (kvmグループに入っていればよい)。すべてこのユーザのデータ領域で完結する。
 #
@@ -63,8 +63,8 @@ WINPOD_WIN_PAGEFILE="${WINPOD_WIN_PAGEFILE:-on}"  # Windowsのページファイ
 WINPOD_SHARE_FOLDERS="${WINPOD_SHARE_FOLDERS:-}"  # Windowsに見せるLinuxのフォルダ (カンマ区切り。例: ~/Downloads,~/Pictures)
                                                   #   LINEの「ファイルを選択」や保存先で選べるようになる。「名前=パス」で表示名も指定できる
                                                   #   変更は次に winpod run したとき(ウィンドウを開き直したとき)に反映される
-WINPOD_MIC_DEVICE="${WINPOD_MIC_DEVICE:-}"    # 使うマイク (空ならUbuntuの既定。例: alsa_input.usb-...  一覧は winpod mics)
-WINPOD_SPEAKER_DEVICE="${WINPOD_SPEAKER_DEVICE:-}"  # 使うスピーカー (空ならUbuntuの既定)
+WINPOD_MIC_DEVICE="${WINPOD_MIC_DEVICE:-}"    # 使うマイク (空ならLinuxの既定。例: alsa_input.usb-...  一覧は winpod mics)
+WINPOD_SPEAKER_DEVICE="${WINPOD_SPEAKER_DEVICE:-}"  # 使うスピーカー (空ならLinuxの既定)
 
 # Windows のインストールISO。
 #  既定: Windows 11 Enterprise LTSC 評価版の日本語版 (Microsoft公式・無償)。
@@ -112,7 +112,7 @@ load_app_profile() {
   fi
   case $APP_FIT in always|once|off) ;; *) APP_PROFILE_ERROR="APP_FIT は always / once / off のどれかにしてください ($APP_FIT)";; esac
   APP_STOP_PROCESSES="${APP_STOP_PROCESSES:-$APP_PROCESS}"
-  APP_WMCLASS="winpod-$WINPOD_APP"    # Ubuntu側のウィンドウの名前 (Dockのアイコンと結び付ける)
+  APP_WMCLASS="winpod-$WINPOD_APP"    # Linux側のウィンドウの名前 (Dockのアイコンと結び付ける)
   # アプリメニューの項目 (.desktop) の名前
   APP_DESKTOP_ID="winpod-$WINPOD_APP"
 }
@@ -233,7 +233,7 @@ winpod_shell_ps1() {
   cat <<'SHELLPS1'
 # winpod: ログオン時に起動し、LINE だけを画面いっぱいに表示し続ける常駐スクリプト。
 # (explorer は通知と通知音のために動かしたまま、タスクバーは自動で隠す)
-# Ubuntu側では FreeRDP のウィンドウ1枚がそのまま LINE の画面になり、移動・サイズ変更・
+# Linux側では FreeRDP のウィンドウ1枚がそのまま LINE の画面になり、移動・サイズ変更・
 # 最大化・最小化はすべて GNOME が行う。Windows側は「画面サイズが変わった」と受け取るだけ。
 $ErrorActionPreference = 'SilentlyContinue'
 $Error.Clear()
@@ -281,7 +281,7 @@ public static class LvW {
       return true; }, IntPtr.Zero);
     return r;
   }
-  // 画面(=Ubuntu側のウィンドウ)をほぼ覆っているか。LINEは起動時に前回の大きさへ戻すことがあり、
+  // 画面(=Linux側のウィンドウ)をほぼ覆っているか。LINEは起動時に前回の大きさへ戻すことがあり、
   // 最大化フラグが付いたまま小さく表示されるので、フラグではなく実際の大きさで判定する
   [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
   [DllImport("user32.dll")] static extern bool SetSysColors(int n, int[] e, int[] c);
@@ -421,7 +421,7 @@ public static class LvKey {
 }
 "@
 # LINEが「通知が来た」とウィンドウを点滅させたこと(タスクバーのアイコンがオレンジになる合図)を受け取る。
-# Ubuntu側の winpod が、それを見てDockのLINEのアイコンを目立たせる (attention.txt)
+# Linux側の winpod が、それを見てDockのLINEのアイコンを目立たせる (attention.txt)
 try {
 Add-Type -ReferencedAssemblies System.Windows.Forms @"
 using System; using System.Threading; using System.Runtime.InteropServices; using System.Windows.Forms;
@@ -453,7 +453,7 @@ if ($env:WINPOD_VALIDATE -or $env:LINEVM_VALIDATE) {
   if (([LvW] -as [type]) -and ([LvKey] -as [type])) { Set-Content "$env:TEMP\winpod-validate.ok" 'ok'; Set-Content "$env:TEMP\linevm-validate.ok" 'ok'; exit 0 } else { exit 1 }
 }
 [LvKey]::Start()
-# 動かすアプリ (Ubuntu側の winpod が app.conf に書く。無ければ LINE)
+# 動かすアプリ (Linux側の winpod が app.conf に書く。無ければ LINE)
 $appProcs = @('LINE'); $appTitle = 'LINE'; $appFit = 'always'
 $launcher = "$env:LOCALAPPDATA\LINE\bin\LineLauncher.exe"
 $fitted = New-Object 'System.Collections.Generic.HashSet[IntPtr]'
@@ -485,7 +485,7 @@ function Start-Line {
   if (Test-Path $launcher) { Start-Process $launcher }
 }
 function Update-Self {
-  # Ubuntu側(winpod)に新しい版があれば入れ替えて、自分を起動し直す (サインアウト不要で更新できる)
+  # Linux側(winpod)に新しい版があれば入れ替えて、自分を起動し直す (サインアウト不要で更新できる)
   if (-not (Test-Path $update)) { return }
   $nh = (Get-FileHash $update).Hash
   if ($nh -eq (Get-FileHash $self).Hash -or $nh -eq $script:badHash) { return }
@@ -542,9 +542,9 @@ function Read-Keys {
     }
   }
 }
-# Ubuntu側でLINEのウィンドウから離れている間は、Windowsの中でもLINEを前面から外す。
+# Linux側でLINEのウィンドウから離れている間は、Windowsの中でもLINEを前面から外す。
 # Windowsの中ではLINEが唯一の窓でずっと前面にあるため、LINEが「見られている」と思って通知音を鳴らさないため。
-# (Ubuntu側の winpod が、FreeRDPのウィンドウのフォーカスを focus.txt に 1/0 で書く)
+# (Linux側の winpod が、FreeRDPのウィンドウのフォーカスを focus.txt に 1/0 で書く)
 $focus = '1'; $lastFg = [IntPtr]::Zero; $focusSince = Get-Date; $awayRetry = [datetime]::MinValue
 function Sync-Focus($main) {
   $f = Get-Content '\\tsclient\winpod\focus.txt' -TotalCount 1
@@ -601,7 +601,7 @@ while ($true) {
             if ($key -ne $script:fitKey) { $script:fitKey = $key; $script:fitTries = 0 }
             if ($script:fitTries++ -lt 8) {
               # LINEは前面にいない間に大きさを変えられると描き直さず、小さいまま映る。
-              # Ubuntu側で別のウィンドウを使っていて前面から外している間でも、合わせる間だけ前面に出す
+              # Linux側で別のウィンドウを使っていて前面から外している間でも、合わせる間だけ前面に出す
               $away = ([LvW]::GetForegroundWindow() -ne $h)
               if ($away) { [LvW]::Activate($h); Start-Sleep -Milliseconds 100 }
               [LvW]::FitToScreen($h)
@@ -620,7 +620,7 @@ while ($true) {
   }
   if (($n % 40) -eq 0) { Update-Self; Run-Tasks; Read-App; Read-Keys }
   if (($n % 12) -eq 0 -and (Test-Path '\\tsclient\winpod')) {
-    # 状態をUbuntu側に書き出す (winpod の不具合調査用。画面とLINEの大きさだけ)
+    # 状態をLinux側に書き出す (winpod の不具合調査用。画面とLINEの大きさだけ)
     $st = @("time " + (Get-Date -Format 'HH:mm:ss'), "screen " + [LvW]::Screen(), "ver " + $ver, "tasks " + $taskInfo, ("keys tilde={0} lshift={1} colon={2} mozc={3}" -f [LvKey]::Shift0Tilde, [LvKey]::LShiftTap, [LvKey]::CtrlColon, [LvKey]::MozcKeys), ("flash=" + [bool]([LvFlash] -as [type]) + " focus=" + $focus + " fg=" + [LvW]::FgName()))
     foreach ($tp in $taskProcs) {
       $e = (Get-Content $tp[2] -Raw -ErrorAction SilentlyContinue); if ($e) { $e = $e.Substring(0, [Math]::Min(300, $e.Length)) -replace "\s+", ' ' }
@@ -729,7 +729,7 @@ reg add 'HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' /v E
 reg add 'HKCU\Software\Microsoft\Input\TSF\Tsf3Override\{03b5835f-f03c-411b-9ce2-aa23e1171e36}' /v NoTsf3Override2 /t REG_DWORD /d 1 /f
 # --- LINE専用の画面: ログオン時に winpod-shell.ps1 を起動し、LINEだけを画面いっぱいに出し続ける ---
 # explorer はシェルのまま残す (LINEの通知と通知音はWindowsの通知の仕組み=explorer が出すため)。
-# タスクバーは自動で隠し、デスクトップのアイコンも隠す (Ubuntu側では LINE だけのウィンドウ1枚に見える)
+# タスクバーは自動で隠し、デスクトップのアイコンも隠す (Linux側では LINE だけのウィンドウ1枚に見える)
 Copy-Item (Join-Path \$PSScriptRoot 'winpod-shell.ps1') "\$env:USERPROFILE\winpod-shell.ps1" -Force
 reg add 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run' /v winpod /t REG_SZ /d "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \$env:USERPROFILE\winpod-shell.ps1" /f
 reg add 'HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' /v HideIcons /t REG_DWORD /d 1 /f
@@ -953,7 +953,7 @@ build_qemu() {
       -device ide-cd,drive=seed,bus=sata.2
     )
   else
-    # ヘッドレス。音声・マイク・IMEはRDP経由でホスト(Ubuntu)側を使うのでVMに音源は付けない
+    # ヘッドレス。音声・マイク・IMEはRDP経由でホスト(Linux)側を使うのでVMに音源は付けない
     args+=( -display none -vga std -boot order=c )
   fi
   printf '%s\0' "${args[@]}"
@@ -996,7 +996,7 @@ wait_rdp() {
 #  - 音声: スピーカー/マイクとも無圧縮PCM (format:1)。圧縮の計算が無く遅延も最小。マイクは通話用
 #  - キーボード: 日本語106/109配列 (type 7 / subtype 2) のスキャンコードで送る。日本語入力はWindows側の
 #                Microsoft IME (半角/全角で切替)。Unicode送信だとBackSpace等が効かず、FreeRDPは
-#                Ubuntu側IMEの変換中文字を扱えないため。キーボードは独占しない (Ubuntuのショートカットが効く)
+#                Linux側IMEの変換中文字を扱えないため。キーボードは独占しない (Linuxのショートカットが効く)
 # キーボード配列 (jp / us / Windowsの配列ID)。auto なら GNOME の入力ソース → localectl の順に見る
 keyboard_kind() {
   local k="$WINPOD_KEYBOARD" l=""
@@ -1459,7 +1459,7 @@ share_folder_args() {
   done
 }
 
-# LINEに通知が来た(Windows側でウィンドウが点滅した = attention.txt が更新された)ら、Ubuntu側のDockの
+# LINEに通知が来た(Windows側でウィンドウが点滅した = attention.txt が更新された)ら、Linux側のDockの
 # LINEのアイコンを「注意を引く」状態にする。LINEのウィンドウに戻ったら(focus.txt が 1)元に戻す。
 # Dock (Ubuntu Dock / Dash to Dock / Dash to Panel) が対応している Unity LauncherEntry の仕組みを使う
 attention_bridge() {
@@ -1535,7 +1535,7 @@ cmd_run() {
   wait_rdp 300 || { warn "Windowsが応答しません。ログ: $LOG_FILE"; return 1; }
   info "${APP_NAME}のウィンドウを表示します。"
   # LINE専用の1枚のウィンドウ: Windows側はシェル(winpod-shell.ps1)がLINEだけを画面いっぱいに出し続け、
-  # Ubuntu側では普通のウィンドウとして GNOME が移動・サイズ変更・最大化・最小化を行う。
+  # Linux側では普通のウィンドウとして GNOME が移動・サイズ変更・最大化・最小化を行う。
   # (RemoteApp方式は GNOME と Windows がウィンドウを二重管理するため、スナップや最大化で固まった)
   # /dynamic-resolution: ウィンドウの大きさが変わるたびにWindowsの画面サイズを合わせる
   mapfile -t RARGS < <(freerdp_common_args)
@@ -1558,7 +1558,10 @@ cmd_run() {
   # SDL_APP_ID: Wayland上のアプリIDをメニュー項目(StartupWMClass=winpod-line)と揃え、Dockにアイコンを出す
   # SDL_MOUSE_FOCUS_CLICKTHROUGH: 別のウィンドウから戻ったときの1回目のクリックもLINEに渡す
   #   (無いと1回目はフォーカスを移すだけで、LINEを操作するには2回クリックが要る)
-  [[ $rdp == sdl-* ]] && env=(env SDL_VIDEODRIVER=wayland SDL_APP_ID=$APP_WMCLASS SDL_MOUSE_FOCUS_CLICKTHROUGH=1)
+  if [[ $rdp == sdl-* ]]; then
+    env=(env SDL_APP_ID=$APP_WMCLASS SDL_MOUSE_FOCUS_CLICKTHROUGH=1)
+    [[ -n ${WAYLAND_DISPLAY:-} ]] && env+=(SDL_VIDEODRIVER=wayland)   # XWayland ではなく Wayland で直接動かす
+  fi
   # ウィンドウのフォーカスの出入りを Windows側に伝える (通知音のため。Windows側の Sync-Focus)。
   # SDL版FreeRDPはそれを詳細ログにしか出さないので、詳細ログを有効にして読み取り、ログファイルには書かない
   local keepdebug=1
@@ -1945,7 +1948,7 @@ ${C_B}winpod $VERSION${C_0} - Windowsアプリ(既定はLINE)を仮想マシン�
 
 特徴:
   - 本物のWindowsの中でLINEを動かすので、音声/ビデオ通話も使える
-  - マイク・スピーカー・クリップボードはUbuntuのものを使う
+  - マイク・スピーカー・クリップボードはLinuxのものを使う
   - root不要 (kvmグループのみ)。すべて $WINPOD_HOME 内で完結
   - Windowsのライセンスは各自で用意する (既定の評価版ISOは期限切れで、約1時間ごとに停止する)
 

@@ -1,10 +1,8 @@
 # winpod — WindowsアプリをLinuxアプリのように使うランチャー
 
-Linux（Ubuntu など）で、Windowsのアプリを**ふつうのLinuxアプリのように**使うためのツールです。
+Linuxで、Windowsのアプリを**ふつうのLinuxアプリのように**使うためのツールです。
 Wineではなく、QEMU/KVM の仮想マシンで本物のWindowsを動かし、その中でアプリを動かします。
 いちばんの対象は **Windows版の公式LINEクライアント** で、設定なしでLINEが使えるようになっています（ほかのアプリは「LINE以外のアプリで使う」を参照）。
-
-> 旧名は linevm です。linevm で作ったVMと設定（`~/.local/share/linevm`、`~/.config/linevm/config`、`LINEVM_*`）は、winpod がそのまま引き継ぎます。
 
 ## winpod でできること
 
@@ -48,26 +46,51 @@ Wineではなく、QEMU/KVM の仮想マシンで本物のWindowsを動かし、
 
 > LINE（LY Corporation）・Microsoft とは無関係の非公式ツールです。LINE本体には手を加えず、公式インストーラで入れた公式クライアントをそのまま動かします。
 
-## しくみ
+## 仕組み
 
-```
-Linux                                Windows (QEMU/KVM, 画面なし)
-┌──────────────────────┐   RDP     ┌──────────────────────────────┐
-│ FreeRDPのウィンドウ    │◀────────▶│ LINE (常に画面いっぱいに表示)   │
-│  = LINEの画面          │ 127.0.0.1 │ winpod-shell.ps1 (常駐)        │
-│ マイク/スピーカー/     │           │  - LINEを画面に合わせる         │
-│ クリップボード         │           │  - 閉じても再表示する           │
-└──────────────────────┘           └──────────────────────────────┘
+```mermaid
+flowchart LR
+  subgraph L["Linux"]
+    W["FreeRDP のウィンドウ<br>（＝ LINE の画面）"]
+    D["マイク・スピーカー<br>クリップボード・共有フォルダ"]
+    H["winpod の補助<br>（画像の貼り付け・通知・フォーカス）"]
+  end
+  subgraph V["Windows（QEMU/KVM、画面なし）"]
+    A["LINE<br>（いつも画面いっぱい）"]
+    S["winpod-shell.ps1（常駐）<br>LINE を画面に合わせる・閉じても再表示する"]
+  end
+  W <-->|"RDP（127.0.0.1 だけ）"| A
+  D --- W
+  H <-->|共有フォルダ| S
 ```
 
 - Windowsは画面なしで起動し、リモートデスクトップ（RDP）は `127.0.0.1` にだけ開きます
 - Linux側のウィンドウの大きさを変えると、Windows側の画面サイズも自動で合わせ、LINEをぴったりに広げます
 - Windows側の常駐スクリプトは、`winpod run` のたびに最新版へ自動で更新されます
 
-## 動作を確認した環境
+## 対応環境
 
+**必須**
+- Linux（x86_64）で、KVM（`/dev/kvm`）が使えること
+- デスクトップ環境（Wayland または X11）と、PipeWire または PulseAudio（音声とマイク）
+
+**おすすめ: SDL版の FreeRDP（`freerdp-sdl`）**
+X11版の FreeRDP（`freerdp3-x11`）でも動きますが、次の機能が使えません。
+
+| 機能 | SDL版 FreeRDP | X11版 FreeRDP |
+|---|---|---|
+| LINEの表示・通話・クリップボード・ファイルの受け渡し | ○ | ○ |
+| 別のウィンドウで作業している間の通知音 | ○ | ×（ウィンドウを離れたことを検知できない） |
+| 通知でDockのアイコンを目立たせる | ○ | × |
+| Wayland の GNOME で、最大化したウィンドウを引っ張って元の大きさに戻す | ○ | × |
+
+- Dockのアイコンを目立たせる機能は、Unity LauncherEntry に対応した Dock（Ubuntu Dock、Dash to Dock、Dash to Panel、KDE Plasma のタスクマネージャーなど）で使えます
+- コピーした画像をLINEに貼る機能は、X11 のデスクトップか、Wayland では XWayland が動いている環境で使えます
+
+**動作を確認した環境**
 - Ubuntu 26.04 LTS（GNOME 50、Wayland）、QEMU 10.2、FreeRDP 3.32（SDL版）
 - 日本語版のWindows 11 と、日本語(JIS)キーボードで使っています。英語配列のキーボードやほかのタイムゾーンは設定で選べますが（「設定」を参照）、十分には試していません
+- ほかのディストリやデスクトップ環境では試していません
 
 ## 必要なもの
 
@@ -76,7 +99,7 @@ Linux                                Windows (QEMU/KVM, 画面なし)
 - ディスク 30GB 程度の空き（ISO 約5GB + 仮想ディスク 約20GB + 一時停止中のメモリの保存分 約3GB）
 - **Windows 11 のライセンス**（下の「Windowsのライセンスについて」を参照）
 
-Debian / Ubuntu の場合:
+Debian / Ubuntu の場合（ほかのディストリでは、同じものをそのディストリのパッケージで入れてください）:
 
 ```bash
 sudo apt install qemu-system-x86 qemu-utils ovmf swtpm swtpm-tools xorriso socat curl freerdp-sdl python3-xlib python3-gi gir1.2-gdkpixbuf-2.0 wl-clipboard
@@ -88,7 +111,7 @@ sudo usermod -aG kvm "$USER"
 
 `kvm` グループに追加した場合は、一度ログアウトしてログインし直してください。
 
-- Wayland のデスクトップでは `freerdp-sdl` を使ってください。X11版（`freerdp3-x11`）でも動きますが、GNOMEで「最大化したウィンドウを引っ張って元に戻す」操作が効かないなど、ウィンドウ操作の一部が使えません
+- `freerdp-sdl` の代わりに `freerdp3-x11` でも動きます（使えない機能は「対応環境」を参照）
 - `python3-xlib`・`python3-gi`・`gir1.2-gdkpixbuf-2.0`・`wl-clipboard` は、コピーした画像をLINEに貼る機能と、通知でDockのアイコンを目立たせる機能に使います。無くてもLINEは使えます
 
 ## インストール
@@ -139,7 +162,7 @@ winpod
 
 - LINEのウィンドウを閉じても、Windowsの中ではLINEが動き続けます（通知を受け取るには、ウィンドウを開いたままにしてください）
 - `WINPOD_SHARE_FOLDERS` に書いたフォルダは、Windowsの「PC」の中に「（フォルダ名） (\\tsclient)」として出ます。LINEでファイルを送るときや保存するときに選んでください
-- Ubuntuのファイラーからのドラッグ＆ドロップや、ファイルのコピー＆貼り付けでは送れません（リモートデスクトップの仕組み上、LINEが受け付けないため）
+- Linuxのファイラーからのドラッグ＆ドロップや、ファイルのコピー＆貼り付けでは送れません（リモートデスクトップの仕組み上、LINEが受け付けないため）
 - PCを終了するときは `winpod stop` でWindowsを一時停止してください。次に `winpod` を実行すると、Windowsの起動を待たずに数秒で戻ります
 
 ## 設定
@@ -243,7 +266,7 @@ WINPOD_APP=notepad WINPOD_HOME=~/.local/share/winpod-notepad winpod
 - **ウィンドウが枠だけ・真っ黒**：もう一度 `winpod` を実行して接続し直してください
 - **Windowsが起動しない**：`winpod screenshot` で画面を確認できます。`winpod log` でログも見られます
 - **音が出ない・マイクが使えない**：LINEの 設定 → 通話 で、スピーカーとマイクが「リモート オーディオ」になっているか確認してください
-- **LINEで貼り付けや右クリックのメニューが効かない**：Ubuntuのファイラーでファイルをコピーした直後だと、クリップボードの中身がLINEの受け付けない形になっています。文字や画像をコピーし直してください
+- **LINEで貼り付けや右クリックのメニューが効かない**：Linuxのファイラーでファイルをコピーした直後だと、クリップボードの中身がLINEの受け付けない形になっています。文字や画像をコピーし直してください
 - **Windows Update のあとに起動しなくなった**：通常起動ではセキュアブートを使わない設定にしてあるので、`winpod shutdown` のあと `winpod` で起動し直してください（`winpod stop` は一時停止なので、起動し直しにはなりません）
 - **キーボードの記号がずれる**：`WINPOD_KEYBOARD` で配列（`jp` / `us` など）を指定して、`winpod` でウィンドウを開き直してください
 
