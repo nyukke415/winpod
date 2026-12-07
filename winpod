@@ -282,13 +282,27 @@ public static class LvW {
     uint p; GetWindowThreadProcessId(GetForegroundWindow(), out p);
     try { return System.Diagnostics.Process.GetProcessById((int)p).ProcessName; } catch { return "?"; }
   }
-  public static void Activate(IntPtr h) {
-    if (h == IntPtr.Zero) return;
+  [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, IntPtr extra);
+  // 前面にできたら、使った方法の名前を返す (できなければ "failed")。
+  // Windowsは裏のプロセスが勝手に前面を変えるのを禁じているので、効く方法を順に試す:
+  //  1. そのまま  2. 今の前面ウィンドウの入力に一時的に相乗りする  3. キー入力を1つ送って「最後に入力したプロセス」になる
+  public static string Activate(IntPtr h) {
+    if (h == IntPtr.Zero) return "none";
+    if (GetForegroundWindow() == h) return "already";
+    SetForegroundWindow(h);
+    if (GetForegroundWindow() == h) return "direct";
     uint p; uint ft = GetWindowThreadProcessId(GetForegroundWindow(), out p), me = GetCurrentThreadId();
     bool att = ft != 0 && ft != me && AttachThreadInput(me, ft, true);
     SetForegroundWindow(h);
     if (att) AttachThreadInput(me, ft, false);
+    if (GetForegroundWindow() == h) return "attach";
+    // F24 (ほぼ使われないキー) を押して離す。キーボードの補正(LvKey)は印付きのキーを無視する
+    keybd_event(0x87, 0, 0, (IntPtr)0x4C56); keybd_event(0x87, 0, 2, (IntPtr)0x4C56);
+    SetForegroundWindow(h);
+    if (GetForegroundWindow() == h) return "input";
+    return "failed";
   }
+
   // 相手(LINE)が忙しくても待たされないよう非同期版を使う (同期版は応答待ちでこのスクリプトごと止まる)
   [DllImport("user32.dll", EntryPoint = "ShowWindowAsync")] public static extern bool ShowWindow(IntPtr h, int c);
   [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int i);
@@ -634,7 +648,7 @@ function Sync-Focus($main) {
     # 離れて3秒以上たってもLINEが前面のまま(切り替えが効かなかった)なら、10秒に1回だけやり直す
     if ($f -eq '0' -and ((Get-Date) - $script:focusSince).TotalSeconds -gt 3 -and
         ((Get-Date) - $script:awayRetry).TotalSeconds -gt 10 -and [LvW]::FgName() -eq $appProcs[0]) {
-      $script:awayRetry = Get-Date; [LvW]::Activate([LvW]::GetShellWindow())
+      $script:awayRetry = Get-Date; $r = [LvW]::Activate([LvW]::GetShellWindow()); Log-Focus "away retry -> $r"
     }
     return
   }
@@ -643,11 +657,12 @@ function Sync-Focus($main) {
   if ($f -eq '1') { $script:releaseAt = (Get-Date).AddMilliseconds(600) }
   if ($f -eq '0') {
     $script:lastFg = [LvW]::GetForegroundWindow()
-    [LvW]::Activate([LvW]::GetShellWindow())                          # デスクトップを前面に (LINEの後ろにあるので見た目は変わらない)
+    $r = [LvW]::Activate([LvW]::GetShellWindow())                     # デスクトップを前面に (LINEの後ろにあるので見た目は変わらない)
+    Log-Focus "away: activate desktop -> $r"
   } else {
     $h = $script:lastFg
     if ($h -eq [IntPtr]::Zero -or -not [LvW]::IsWindowVisible($h) -or $h -eq [LvW]::GetShellWindow()) { $h = $main }
-    if ($h) { [LvW]::Activate($h) }                                               # 戻ってきたら、離れる前のLINEの窓を前面に
+    if ($h) { $r = [LvW]::Activate($h); Log-Focus "back: activate -> $r" }                                               # 戻ってきたら、離れる前のLINEの窓を前面に
   }
 }
 $flashSeen = 0; $flashHwnd = [IntPtr]::Zero
@@ -688,9 +703,9 @@ while ($true) {
               # LINEは前面にいない間に大きさを変えられると描き直さず、小さいまま映る。
               # Linux側で別のウィンドウを使っていて前面から外している間でも、合わせる間だけ前面に出す
               $away = ([LvW]::GetForegroundWindow() -ne $h)
-              if ($away) { [LvW]::Activate($h); Start-Sleep -Milliseconds 100 }
+              if ($away) { [void][LvW]::Activate($h); Start-Sleep -Milliseconds 100 }
               [LvW]::FitToScreen($h)
-              if ($away -and $script:focus -eq '0') { Start-Sleep -Milliseconds 300; [LvW]::Activate([LvW]::GetShellWindow()) }
+              if ($away -and $script:focus -eq '0') { Start-Sleep -Milliseconds 300; [void][LvW]::Activate([LvW]::GetShellWindow()) }
             }
           } else { $script:fitTries = 0; [void]$fitted.Add($h) }
         }
