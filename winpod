@@ -70,6 +70,7 @@ WINPOD_MIC_DEVICE="${WINPOD_MIC_DEVICE:-}"    # 使うマイク (空ならLinux�
 WINPOD_SPEAKER_DEVICE="${WINPOD_SPEAKER_DEVICE:-}"  # 使うスピーカー (空ならLinuxの既定)
 WINPOD_SCROLL_LOCAL="${WINPOD_SCROLL_LOCAL:-on}"   # on: スクロールの向きをLinuxと同じにする (SDL版FreeRDPは、ナチュラルスクロールの
                                                   #   タッチパッドの向きを元に戻して送るので、LINEの中だけ逆になる。FreeRDPの設定 UseLocalMouseScrollDirection)
+WINPOD_CAMERA="${WINPOD_CAMERA:-auto}"           # winpod camera on で Windows に渡すカメラ: auto (USBのカメラを探す) / ベンダーID:プロダクトID (例 5986:2113)
 WINPOD_ECHO_CANCEL="${WINPOD_ECHO_CANCEL:-on}"   # on: 通話でスピーカーの音をマイクが拾って相手に返す(ハウリング)のを、Linux側で取り除く
                                                   #   (PipeWire の echo-cancel。RDPの音の遅れがあるので、Windows側のLINEのエコー除去では取り切れない)
 
@@ -1390,6 +1391,8 @@ cmd_suspend() {
   vm_running || { info "VMは起動していません。"; return 0; }
   info "Windowsを一時停止しています (メモリの中身を保存)..."
   pkill -f -- "$(rdp_pattern)" 2>/dev/null || true
+  # 渡したカメラ (USB) を付けたままでは保存できないことがあるので、先に Linux に戻す
+  camera_detach >/dev/null 2>&1 || true
   mapfile -d '' -t QARGS < <(build_qemu run)
   local sig; sig="$(printf '%s\n' "${QARGS[@]}" | sha256sum | cut -c1-16)"
   rm -f "$STATE_FILE.tmp"
@@ -2180,6 +2183,68 @@ cmd_desktop() {
   disown
 }
 
+# --- カメラ (winpod camera) ---
+# SDL版FreeRDPのカメラの転送 (MS-RDPECAM) は、ビルドによっては使えない (Ubuntu 26.04 の FreeRDP 3.33 など)。
+# そこで、通話のときだけカメラを USB ごと仮想マシンに渡す (QMP の device_add usb-host)。渡している間は Linux では使えない
+
+# 渡すカメラを探す。出力: "ベンダーID プロダクトID バス番号 デバイス番号 名前" (IDは16進)。見つからなければ何も出さない
+camera_find() {
+  local d want="" i
+  [[ $WINPOD_CAMERA != auto ]] && want="${WINPOD_CAMERA,,}"
+  for d in /sys/bus/usb/devices/*; do
+    [[ -f $d/idVendor && -f $d/busnum ]] || continue
+    local id; id="$(<"$d/idVendor"):$(<"$d/idProduct")"
+    if [[ -n $want ]]; then
+      [[ $id == "$want" ]] || continue
+    else
+      # インターフェースのどれかが映像 (クラス 0e = Video) のものをカメラとみなす
+      local video=0
+      for i in "$d"/"${d##*/}":*/bInterfaceClass; do [[ -f $i && $(<"$i") == 0e ]] && { video=1; break; }; done
+      (( video )) || continue
+    fi
+    printf '%s %s %s %s %s\n' "$(<"$d/idVendor")" "$(<"$d/idProduct")" "$(<"$d/busnum")" "$(<"$d/devnum")" "$(cat "$d/product" 2>/dev/null || echo camera)"
+    return 0
+  done
+}
+
+camera_detach() {
+  qmp '{"execute":"device_del","arguments":{"id":"winpod-cam"}}' | grep -q '"error"' && return 1
+  return 0
+}
+
+cmd_camera() {
+  local sub="${1:-status}" vid pid bus dev name node
+  case "$sub" in
+    on)
+      vm_running || die "Windowsが動いていません。先に 'winpod' でLINEを開いてください。"
+      read -r vid pid bus dev name < <(camera_find) || true
+      [[ -n ${vid:-} ]] || die "カメラが見つかりません (WINPOD_CAMERA=$WINPOD_CAMERA)。"
+      node="$(printf '/dev/bus/usb/%03d/%03d' "$((10#$bus))" "$((10#$dev))")"
+      if [[ ! -w $node ]]; then
+        warn "カメラ ($name) を仮想マシンに渡す権限がありません。一度だけ、次を実行してください (sudo):"
+        echo "  echo 'SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"$vid\", ATTR{idProduct}==\"$pid\", TAG+=\"uaccess\"' | sudo tee /etc/udev/rules.d/71-winpod-camera.rules >/dev/null && sudo udevadm control --reload-rules && sudo udevadm trigger --action=change --attr-match=idVendor=$vid --attr-match=idProduct=$pid"
+        echo "  そのあと、もう一度 winpod camera on"
+        return 1
+      fi
+      local out
+      out="$(qmp "{\"execute\":\"device_add\",\"arguments\":{\"driver\":\"usb-host\",\"id\":\"winpod-cam\",\"vendorid\":$((16#$vid)),\"productid\":$((16#$pid))}}")"
+      if grep -q 'Duplicate' <<<"$out"; then info "カメラ ($name) はもうWindowsに渡しています。"; return 0; fi
+      grep -q '"error"' <<<"$out" && die "カメラを渡せませんでした: $(grep -o '"desc": *"[^"]*"' <<<"$out" | tail -1)"
+      info "カメラ ($name) をWindowsに渡しました。LINEの通話で使えます (数秒かかることがあります)。"
+      info "  Linuxに戻す: winpod camera off  (渡している間は Linux のアプリでは使えません)" ;;
+    off)
+      vm_running || { info "Windowsは動いていません。"; return 0; }
+      if camera_detach; then info "カメラを Linux に戻しました。"; else info "カメラはWindowsに渡していません。"; fi ;;
+    status)
+      read -r vid pid bus dev name < <(camera_find) || true
+      [[ -n ${vid:-} ]] && info "カメラ: $name ($vid:$pid)" || info "カメラが見つかりません。"
+      if vm_running && qmp '{"execute":"query-usb"}' 2>/dev/null | grep -q 'winpod-cam'; then info "Windowsに渡しています。"
+      elif vm_running && qmp '{"execute":"qom-list","arguments":{"path":"/machine/peripheral"}}' | grep -q '"winpod-cam"'; then info "Windowsに渡しています。"
+      else info "Windowsには渡していません。"; fi ;;
+    *) die "使い方: winpod camera on | off | status" ;;
+  esac
+}
+
 cmd_stop() {
   # 一時停止中の状態が残っていたら破棄する (シャットダウン扱い)
   [[ -f "$STATE_FILE" ]] && { rm -f "$STATE_FILE" "$STATE_SIG"; info "一時停止していた状態を破棄しました。"; }
@@ -2271,6 +2336,7 @@ ${C_B}winpod $VERSION${C_0} - Windowsアプリ(既定はLINE)を仮想マシン�
               WINPOD_APP=<名前> winpod で表示するアプリを切り替える
   google-ime  Google日本語入力を入れ、Linux側のMozcの設定・辞書を移す (Googleの利用規約あり)
   mics        マイクの一覧 (使うマイクを選ぶ用)
+  camera on|off  カメラを USB ごとWindowsに渡す / Linuxに戻す (通話でカメラを使うとき。渡している間は Linux では使えない)
   tune        Windowsの時刻合わせと軽量化の設定 (古いVM向け。管理者の確認が1回出る)
   log         ログを表示 (log focus: フォーカスと日本語入力の状態 / log status: Windows側の状態)
   reset       VMを削除して作り直す (ISOは残す)
@@ -2323,6 +2389,7 @@ main() {
     add)              cmd_add "$@" ;;
     tune)             cmd_tune ;;
     mics)             cmd_mics ;;
+    camera)           cmd_camera "$@" ;;
     log|logs)         cmd_log "$@" ;;
     help|-h|--help)   cmd_help ;;
     version|-v|--version) echo "winpod $VERSION" ;;
