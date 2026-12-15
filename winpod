@@ -1190,11 +1190,13 @@ echo_cancel_start() {
   pkill -f -- "node.name = \"$tag-source\"" 2>/dev/null && sleep 0.5
   [[ $WINPOD_ECHO_CANCEL == on ]] || return 0
   have pw-cli && have wpctl || { warn "pw-cli / wpctl が無いので、エコー除去を使わずに開きます。"; return 0; }
+  # node.latency: 処理の単位を約21ミリ秒にする。標準の10ミリ秒では、ノートPCのスピーカーで音切れ(xrun)が1秒に数回起き、音が割れた
+  local lat='node.latency = "1024/48000"'
   local args="{ library.name = aec/libspa-aec-webrtc"
-  args+=" capture.props = { node.name = \"$tag-capture\" node.passive = true${WINPOD_MIC_DEVICE:+ target.object = \"$WINPOD_MIC_DEVICE\"} }"
-  args+=" source.props = { node.name = \"$tag-source\" node.description = \"winpod (echo cancel)\" }"
-  args+=" sink.props = { node.name = \"$tag-sink\" node.description = \"winpod (echo cancel)\" }"
-  args+=" playback.props = { node.name = \"$tag-playback\" node.passive = true${WINPOD_SPEAKER_DEVICE:+ target.object = \"$WINPOD_SPEAKER_DEVICE\"} } }"
+  args+=" capture.props = { node.name = \"$tag-capture\" node.passive = true $lat${WINPOD_MIC_DEVICE:+ target.object = \"$WINPOD_MIC_DEVICE\"} }"
+  args+=" source.props = { node.name = \"$tag-source\" node.description = \"winpod (echo cancel)\" $lat }"
+  args+=" sink.props = { node.name = \"$tag-sink\" node.description = \"winpod (echo cancel)\" $lat }"
+  args+=" playback.props = { node.name = \"$tag-playback\" node.passive = true $lat${WINPOD_SPEAKER_DEVICE:+ target.object = \"$WINPOD_SPEAKER_DEVICE\"} } }"
   setsid pw-cli -m load-module libpipewire-module-echo-cancel "$args" >/dev/null 2>&1 </dev/null &
   EC_PID=$!
   disown
