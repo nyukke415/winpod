@@ -2337,6 +2337,19 @@ cmd_doctor() {
   [[ $ok == 1 ]] && info "問題は見つかりませんでした。" || warn "上の [NG] を解消してください。"
 }
 
+# 診断をターミナルのウィンドウで見せる (メニューの「診断」用)。
+# GNOME はメニュー項目の右クリックの項目 (Desktop Action) では Terminal=true を無視し、ターミナルを開かずに実行するため
+cmd_doctor_window() {
+  local self; self="$(readlink -f "${BASH_SOURCE[0]}")"
+  local cmd="\"$self\" doctor; echo; read -r -p 'Enter で閉じます' _"
+  if have xdg-terminal-exec; then exec xdg-terminal-exec bash -c "$cmd"
+  elif have x-terminal-emulator; then exec x-terminal-emulator -e bash -c "$cmd"
+  elif have gnome-terminal; then exec gnome-terminal -- bash -c "$cmd"
+  elif have konsole; then exec konsole -e bash -c "$cmd"
+  elif have xterm; then exec xterm -e bash -c "$cmd"
+  else cmd_doctor; fi
+}
+
 cmd_help() {
   cat <<EOF
 ${C_B}winpod $VERSION${C_0} - Windowsアプリ(既定はLINE)を仮想マシンの中の本物のWindowsで動かす (Wine不要・通話対応)
@@ -2405,6 +2418,7 @@ main() {
     reset)            cmd_reset ;;
     status)           cmd_status ;;
     doctor|check)     cmd_doctor ;;
+    doctor-window)    cmd_doctor_window ;;
     google-ime)       cmd_google_ime ;;
     add)              cmd_add "$@" ;;
     tune)             cmd_tune ;;

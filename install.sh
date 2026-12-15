@@ -63,8 +63,7 @@ Exec=$exe shutdown
 
 [Desktop Action Doctor]
 Name=診断 (ターミナル)
-Exec=$exe doctor
-Terminal=true
+Exec=$exe doctor-window
 DESKTOP
   echo "メニューに登録しました: $APP_DIR/winpod-$app.desktop"
 }
