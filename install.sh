@@ -43,7 +43,15 @@ Icon=winpod
 Terminal=false
 Categories=$cats
 StartupWMClass=winpod-$app
-Actions=Stop;Shutdown;Doctor;
+Actions=CameraOn;CameraOff;Stop;Shutdown;Doctor;
+
+[Desktop Action CameraOn]
+Name=カメラをWindowsで使う (通話用)
+Exec=$exe camera on
+
+[Desktop Action CameraOff]
+Name=カメラをLinuxに戻す
+Exec=$exe camera off
 
 [Desktop Action Stop]
 Name=一時停止 (次回は数秒で再開)

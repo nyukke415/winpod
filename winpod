@@ -2217,15 +2217,29 @@ camera_detach() {
   return 0
 }
 
+# 結果を知らせる。メニュー (Dock のアイコンの右クリック) から実行したときは画面に何も出ないので、デスクトップの通知で知らせる
+camera_notice() {
+  local level="$1"; shift
+  if [[ -t 1 ]] || ! have notify-send; then
+    case "$level" in ok) info "$*" ;; *) warn "$*" ;; esac
+  else
+    local -a urgent=(); [[ $level == ok ]] || urgent=(-u critical)
+    # アイコンはメニュー項目と同じもの (無ければ winpod)
+    local icon; icon="$(sed -n 's/^Icon=//p' "${XDG_DATA_HOME:-$HOME/.local/share}/applications/$APP_WMCLASS.desktop" 2>/dev/null | head -1)"
+    notify-send -a "$APP_NAME" -i "${icon:-winpod}" "${urgent[@]}" "$APP_NAME のカメラ" "$*" 2>/dev/null || true
+  fi
+}
+
 cmd_camera() {
   local sub="${1:-status}" vid pid bus dev name node
   case "$sub" in
     on)
-      vm_running || die "Windowsが動いていません。先に 'winpod' でLINEを開いてください。"
+      vm_running || { camera_notice err "Windowsが動いていません。先にLINEを開いてください。"; return 1; }
       read -r vid pid bus dev name < <(camera_find) || true
-      [[ -n ${vid:-} ]] || die "カメラが見つかりません (WINPOD_CAMERA=$WINPOD_CAMERA)。"
+      [[ -n ${vid:-} ]] || { camera_notice err "カメラが見つかりません (WINPOD_CAMERA=$WINPOD_CAMERA)。"; return 1; }
       node="$(printf '/dev/bus/usb/%03d/%03d' "$((10#$bus))" "$((10#$dev))")"
       if [[ ! -w $node ]]; then
+        [[ -t 1 ]] || camera_notice err "カメラを渡す権限がありません。ターミナルで winpod camera on を実行すると、権限を付ける手順が出ます。"
         warn "カメラ ($name) を仮想マシンに渡す権限がありません。一度だけ、次を実行してください (sudo):"
         echo "  echo 'SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"$vid\", ATTR{idProduct}==\"$pid\", TAG+=\"uaccess\"' | sudo tee /etc/udev/rules.d/71-winpod-camera.rules >/dev/null && sudo udevadm control --reload-rules && sudo udevadm trigger --action=change --attr-match=idVendor=$vid --attr-match=idProduct=$pid"
         echo "  そのあと、もう一度 winpod camera on"
@@ -2233,13 +2247,14 @@ cmd_camera() {
       fi
       local out
       out="$(qmp "{\"execute\":\"device_add\",\"arguments\":{\"driver\":\"usb-host\",\"id\":\"winpod-cam\",\"vendorid\":$((16#$vid)),\"productid\":$((16#$pid))}}")"
-      if grep -q 'Duplicate' <<<"$out"; then info "カメラ ($name) はもうWindowsに渡しています。"; return 0; fi
-      grep -q '"error"' <<<"$out" && die "カメラを渡せませんでした: $(grep -o '"desc": *"[^"]*"' <<<"$out" | tail -1)"
-      info "カメラ ($name) をWindowsに渡しました。LINEの通話で使えます (数秒かかることがあります)。"
-      info "  Linuxに戻す: winpod camera off  (渡している間は Linux のアプリでは使えません)" ;;
+      if grep -q 'Duplicate' <<<"$out"; then camera_notice ok "カメラ ($name) はもうWindowsで使えます。"; return 0; fi
+      if grep -q '"error"' <<<"$out"; then
+        camera_notice err "カメラを渡せませんでした: $(grep -o '"desc": *"[^"]*"' <<<"$out" | tail -1)"; return 1
+      fi
+      camera_notice ok "カメラ ($name) をWindowsで使えるようにしました (LINEの通話用)。使い終わったら「カメラをLinuxに戻す」。渡している間はLinuxのアプリでは使えません。" ;;
     off)
-      vm_running || { info "Windowsは動いていません。"; return 0; }
-      if camera_detach; then info "カメラを Linux に戻しました。"; else info "カメラはWindowsに渡していません。"; fi ;;
+      vm_running || { camera_notice ok "Windowsは動いていません (カメラはLinuxで使えます)。"; return 0; }
+      if camera_detach; then camera_notice ok "カメラをLinuxに戻しました。"; else camera_notice ok "カメラはWindowsに渡していません (Linuxで使えます)。"; fi ;;
     status)
       read -r vid pid bus dev name < <(camera_find) || true
       [[ -n ${vid:-} ]] && info "カメラ: $name ($vid:$pid)" || info "カメラが見つかりません。"
