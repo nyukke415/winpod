@@ -71,7 +71,7 @@ WINPOD_SPEAKER_DEVICE="${WINPOD_SPEAKER_DEVICE:-}"  # 使うスピーカー (空
 WINPOD_SCROLL_LOCAL="${WINPOD_SCROLL_LOCAL:-on}"   # on: スクロールの向きをLinuxと同じにする (SDL版FreeRDPは、ナチュラルスクロールの
                                                   #   タッチパッドの向きを元に戻して送るので、LINEの中だけ逆になる。FreeRDPの設定 UseLocalMouseScrollDirection)
 WINPOD_CAMERA="${WINPOD_CAMERA:-auto}"           # winpod camera on で Windows に渡すカメラ: auto (USBのカメラを探す) / ベンダーID:プロダクトID (例 5986:2113)
-WINPOD_ECHO_CANCEL="${WINPOD_ECHO_CANCEL:-on}"   # on: 通話でスピーカーの音をマイクが拾って相手に返す(ハウリング)のを、Linux側で取り除く
+WINPOD_ECHO_CANCEL="${WINPOD_ECHO_CANCEL:-off}"  # on: 通話でスピーカーの音をマイクが拾って相手に返す(ハウリング)のを、Linux側で取り除く
                                                   #   (PipeWire の echo-cancel。RDPの音の遅れがあるので、Windows側のLINEのエコー除去では取り切れない)
 
 # Windows のインストールISO。
