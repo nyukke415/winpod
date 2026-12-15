@@ -68,6 +68,10 @@ WINPOD_SHARE_FOLDERS="${WINPOD_SHARE_FOLDERS:-}"  # Windowsに見せるLinuxの�
                                                   #   変更は次に winpod run したとき(ウィンドウを開き直したとき)に反映される
 WINPOD_MIC_DEVICE="${WINPOD_MIC_DEVICE:-}"    # 使うマイク (空ならLinuxの既定。例: alsa_input.usb-...  一覧は winpod mics)
 WINPOD_SPEAKER_DEVICE="${WINPOD_SPEAKER_DEVICE:-}"  # 使うスピーカー (空ならLinuxの既定)
+WINPOD_SCROLL_LOCAL="${WINPOD_SCROLL_LOCAL:-on}"   # on: スクロールの向きをLinuxと同じにする (SDL版FreeRDPは、ナチュラルスクロールの
+                                                  #   タッチパッドの向きを元に戻して送るので、LINEの中だけ逆になる。FreeRDPの設定 UseLocalMouseScrollDirection)
+WINPOD_ECHO_CANCEL="${WINPOD_ECHO_CANCEL:-on}"   # on: 通話でスピーカーの音をマイクが拾って相手に返す(ハウリング)のを、Linux側で取り除く
+                                                  #   (PipeWire の echo-cancel。RDPの音の遅れがあるので、Windows側のLINEのエコー除去では取り切れない)
 
 # Windows のインストールISO。
 #  既定: Windows 11 Enterprise LTSC 評価版の日本語版 (Microsoft公式・無償)。
@@ -1162,15 +1166,73 @@ start_freerdp() {
 }
 
 freerdp_common_args() {
+  # エコー除去を使っているときは、その入口・出口をスピーカー・マイクにする (echo_cancel_start)
+  local spk="${EC_SPEAKER:-$WINPOD_SPEAKER_DEVICE}" mic="${EC_MIC:-$WINPOD_MIC_DEVICE}"
   printf '%s\n' \
     "/v:127.0.0.1:${WINPOD_RDP_PORT}" "/u:${WINPOD_WINUSER}" "/p:${WINPOD_WINPASS}" \
     "/cert:ignore" "/sec:tls" \
     "-compression" \
     "-wallpaper" "-themes" "-menu-anims" "-window-drag" "-aero" "-fonts" \
     "$(keyboard_arg)" "-grab-keyboard" "-grab-mouse" \
-    "/sound:sys:${WINPOD_RDP_AUDIO},format:1${WINPOD_SPEAKER_DEVICE:+,dev:$WINPOD_SPEAKER_DEVICE}" \
-    "/microphone:sys:${WINPOD_RDP_AUDIO},format:1${WINPOD_MIC_DEVICE:+,dev:$WINPOD_MIC_DEVICE}" \
+    "/sound:sys:${WINPOD_RDP_AUDIO},format:1${spk:+,dev:$spk}" \
+    "/microphone:sys:${WINPOD_RDP_AUDIO},format:1${mic:+,dev:$mic}" \
     "+clipboard"
+}
+
+# エコー除去 (WINPOD_ECHO_CANCEL)。PipeWire の echo-cancel を pw-cli に読み込ませ、pw-cli が動いている間だけ使う。
+# 使えたら EC_SPEAKER / EC_MIC に、FreeRDP が使うスピーカー・マイクの名前を入れる。
+# 前回の pw-cli が残っていれば止めてから作り直す (名前にポート番号を入れて、ほかの winpod と分ける)
+echo_cancel_start() {
+  EC_SPEAKER=; EC_MIC=; EC_PID=
+  local tag="winpod-ec-${WINPOD_RDP_PORT}"
+  pkill -f -- "node.name = \"$tag-source\"" 2>/dev/null && sleep 0.5
+  [[ $WINPOD_ECHO_CANCEL == on ]] || return 0
+  have pw-cli && have wpctl || { warn "pw-cli / wpctl が無いので、エコー除去を使わずに開きます。"; return 0; }
+  local args="{ library.name = aec/libspa-aec-webrtc"
+  args+=" capture.props = { node.name = \"$tag-capture\" node.passive = true${WINPOD_MIC_DEVICE:+ target.object = \"$WINPOD_MIC_DEVICE\"} }"
+  args+=" source.props = { node.name = \"$tag-source\" node.description = \"winpod (echo cancel)\" }"
+  args+=" sink.props = { node.name = \"$tag-sink\" node.description = \"winpod (echo cancel)\" }"
+  args+=" playback.props = { node.name = \"$tag-playback\" node.passive = true${WINPOD_SPEAKER_DEVICE:+ target.object = \"$WINPOD_SPEAKER_DEVICE\"} } }"
+  setsid pw-cli -m load-module libpipewire-module-echo-cancel "$args" >/dev/null 2>&1 </dev/null &
+  EC_PID=$!
+  disown
+  local i
+  for ((i = 0; i < 20; i++)); do
+    if wpctl status 2>/dev/null | grep -q -- "$tag-source"; then
+      EC_SPEAKER="$tag-sink"; EC_MIC="$tag-source"; return 0
+    fi
+    kill -0 "$EC_PID" 2>/dev/null || break
+    sleep 0.2
+  done
+  kill "$EC_PID" 2>/dev/null; EC_PID=
+  warn "エコー除去を用意できなかったので、使わずに開きます。"
+}
+
+# SDL版FreeRDPの利用者設定 (~/.config/freerdp/sdl-freerdp.json) に UseLocalMouseScrollDirection を書く (WINPOD_SCROLL_LOCAL)。
+# ほかの項目は残す。書き換えられないときは何もしない
+scroll_direction_pref() {
+  [[ $WINPOD_SCROLL_LOCAL == on ]] || return 0
+  have python3 || return 0
+  python3 - "${XDG_CONFIG_HOME:-$HOME/.config}/freerdp/sdl-freerdp.json" <<'PY' || warn "FreeRDP の設定 (sdl-freerdp.json) を書き換えられませんでした。スクロールの向きが逆になることがあります。"
+import json, os, sys
+p = sys.argv[1]
+try:
+    with open(p) as f: d = json.load(f)
+except FileNotFoundError: d = {}
+if not isinstance(d, dict): sys.exit(1)
+if d.get("UseLocalMouseScrollDirection") is True: sys.exit(0)
+d["UseLocalMouseScrollDirection"] = True
+os.makedirs(os.path.dirname(p), exist_ok=True)
+with open(p + ".tmp", "w") as f: json.dump(d, f, indent=2); f.write("\n")
+os.replace(p + ".tmp", p)
+PY
+}
+
+# FreeRDP (pid) が終わったら、エコー除去の pw-cli も止める
+echo_cancel_stop_with() {
+  [[ -n ${EC_PID:-} ]] || return 0
+  ( while kill -0 "$1" 2>/dev/null; do sleep 5; done; kill "$EC_PID" 2>/dev/null ) >/dev/null 2>&1 </dev/null &
+  disown
 }
 
 vm_running() {
@@ -1723,8 +1785,6 @@ cmd_run() {
   # Linux側では普通のウィンドウとして GNOME が移動・サイズ変更・最大化・最小化を行う。
   # (RemoteApp方式は GNOME と Windows がウィンドウを二重管理するため、スナップや最大化で固まった)
   # /dynamic-resolution: ウィンドウの大きさが変わるたびにWindowsの画面サイズを合わせる
-  mapfile -t RARGS < <(freerdp_common_args)
-  mapfile -t SARGS < <(share_folder_args)
   local mark; mark="$(wc -l <"$LOG_FILE" 2>/dev/null || echo 0)"
   # 前回のFreeRDPが残っていると同じセッションを奪い合うので終了させる
   # (切断済みのFreeRDPはSIGTERMを無視することがあるので、待っても残れば強制終了)
@@ -1733,6 +1793,10 @@ cmd_run() {
     for i in 1 2 3 4 5 6; do pgrep -f -- "$pat" >/dev/null || break; sleep 0.5; done
     pkill -9 -f -- "$pat" 2>/dev/null || true; sleep 0.5
   fi
+  echo_cancel_start
+  [[ $rdp == sdl-* ]] && scroll_direction_pref
+  mapfile -t RARGS < <(freerdp_common_args)
+  mapfile -t SARGS < <(share_folder_args)
   # Windows側のLINE専用シェルの最新版を共有フォルダに置く (シェルが自動で入れ替える)
   mkdir -p "$SHARE_DIR"; link_runtime_files; winpod_shell_ps1 >"$SHARE_DIR/winpod-shell.ps1"
   # linevm で作ったVM: 古い常駐スクリプトが探す名前でも置き、共有フォルダも旧名で見せる (新しい版に入れ替わるまで)
@@ -1763,6 +1827,7 @@ cmd_run() {
     +auto-reconnect > >(exec >>"$LOG_FILE" 2>&1; focus_filter "$keepdebug") 2>&1 &
   local rpid=$!
   disown
+  echo_cancel_stop_with "$rpid"
   [[ $rdp == sdl-* ]] || unmaximize_on_start
   clip_bridge "$rpid"
   if [[ $rdp == sdl-* ]]; then attention_bridge "$rpid"; fi
@@ -2227,6 +2292,8 @@ ${C_B}winpod $VERSION${C_0} - Windowsアプリ(既定はLINE)を仮想マシン�
   WINPOD_WIN_THEME=$WINPOD_WIN_THEME          Windowsの色 (auto: Linuxに合わせる / dark / light / keep)。次の winpod で反映
   WINPOD_WIN_AUTO_DND=$WINPOD_WIN_AUTO_DND        off: 「応答不可」を自動でオンにしない (全画面のLINEで通知が止まらないように)
   WINPOD_WIN_PAGEFILE=$WINPOD_WIN_PAGEFILE       Windowsのページファイル (off で無効。変更後は winpod tune)
+  WINPOD_ECHO_CANCEL=$WINPOD_ECHO_CANCEL          on: 通話のハウリングを Linux側で取り除く (PipeWire の echo-cancel)
+  WINPOD_SCROLL_LOCAL=$WINPOD_SCROLL_LOCAL         on: スクロールの向きを Linux と同じにする
   WINPOD_IME_TOGGLE_KEYS=$WINPOD_IME_TOGGLE_KEYS   日本語入力オン/オフの追加キー (lshift-tap, ctrl-colon)
   WINPOD_MOZC_KEYS=$WINPOD_MOZC_KEYS          on: 日本語入力中の Ctrl+. / Ctrl+, をカタカナ / 英数 変換に
   WINPOD_CLIP_IMAGE=$WINPOD_CLIP_IMAGE         on: コピーした画像(PNG)をLINEに貼れるようにする

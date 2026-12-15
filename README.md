@@ -16,6 +16,8 @@ Wineではなく、QEMU/KVM の仮想マシンで本物のWindowsを動かし、
 - ウィンドウの大きさを変えると、中のLINEもぴったりの大きさに組み直されます（狭くしても表示が切れません）
 - **通知が来ると、DockのLINEのアイコンが目立つ**（Windowsでタスクバーのアイコンがオレンジになるのと同じ合図）。LINEのウィンドウに戻ると元に戻ります
 - 別のウィンドウで作業している間も、LINEの通知音が鳴ります
+- ノートPCの内蔵マイクとスピーカーで通話しても、ハウリングしないようにエコーを取り除きます
+- タッチパッドのスクロールの向き（ナチュラルスクロール）がLinuxと同じになります
 - Windowsが「応答不可」を自動でオンにしないようにします（LINEはWindowsの中で画面いっぱいに出ているので「全画面のアプリ」とみなされ、そのままだと通知が止まり、LINEで通知をオンにすることもできません）
 - Windowsの色（ダーク / ライト）をLinuxの設定に合わせます。LINEの設定でダークを選べるようになります
 - LINEの中で最小化や閉じるを押しても、すぐに表示し直すので「どこかに消える」ことがありません
@@ -196,6 +198,8 @@ WINPOD_DISK_GB=64             # 仮想ディスクの大きさ(GB)
 WINPOD_WINDOW_SIZE=1000x900   # 最初に開くウィンドウの大きさ
 WINPOD_MIC_DEVICE=alsa_input.usb-...   # 使うマイク（空ならLinuxの既定。一覧は winpod mics）
 WINPOD_SPEAKER_DEVICE=alsa_output...   # 使うスピーカー（空ならLinuxの既定）
+WINPOD_ECHO_CANCEL=on         # 通話で、スピーカーの音をマイクが拾って相手に返す（ハウリング）のを Linux 側で取り除く（PipeWire の echo-cancel）
+WINPOD_SCROLL_LOCAL=on        # スクロールの向きを Linux と同じにする（FreeRDP の設定 UseLocalMouseScrollDirection を書く）
 WINPOD_KEYBOARD=auto          # キーボード配列: jp / us / Windowsの配列ID（例 0x00000407）/ auto（Linuxの設定から）
 WINPOD_TIMEZONE=auto          # Windowsのタイムゾーン名（例 "Tokyo Standard Time"）/ auto（Linuxの設定から。インストール時だけ使う）
 WINPOD_LANG=ja-JP             # Windowsの言語と地域（ISOの言語と同じにする）
