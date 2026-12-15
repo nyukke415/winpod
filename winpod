@@ -59,6 +59,9 @@ WINPOD_IME_TOGGLE_KEYS="${WINPOD_IME_TOGGLE_KEYS:-}" # 日本語入力オン/オ
 WINPOD_CLIP_IMAGE="${WINPOD_CLIP_IMAGE:-on}"         # on: Linuxでコピーした画像(PNG)をLINEに貼れるようにする (下の clip_bridge)
 WINPOD_MOZC_KEYS="${WINPOD_MOZC_KEYS:-off}"         # on: 日本語入力中の Ctrl+. / Ctrl+, を F7(カタカナ) / F10(英数) に置き換える
                                                     #     (Mozcで Ctrl+. 等を使う設定にしている人向け。Windows版では効かないため)
+WINPOD_WIN_THEME="${WINPOD_WIN_THEME:-auto}"      # Windowsの色: auto=Linux(GNOMEの color-scheme)に合わせる / dark / light / keep=変えない
+WINPOD_WIN_AUTO_DND="${WINPOD_WIN_AUTO_DND:-off}"  # off: Windowsが「応答不可」を自動でオンにする条件(全画面・ゲーム・画面の複製・更新後1時間)を切る / keep: 変えない
+                                                  #   (LINEはWindowsの中で画面いっぱいに出ているので「全画面のアプリ」とみなされ、通知が止まるため)
 WINPOD_WIN_PAGEFILE="${WINPOD_WIN_PAGEFILE:-on}"  # Windowsのページファイル: on=自動管理 / off=無効 (書き込みは減るが、メモリ不足でアプリが落ちることがある)
 WINPOD_SHARE_FOLDERS="${WINPOD_SHARE_FOLDERS:-}"  # Windowsに見せるLinuxのフォルダ (カンマ区切り。例: ~/Downloads,~/Pictures)
                                                   #   LINEの「ファイルを選択」や保存先で選べるようになる。「名前=パス」で表示名も指定できる
@@ -1645,6 +1648,66 @@ write_keys_conf() {
   } >"$SHARE_DIR/keys.conf"
 }
 
+# Windowsの色 (dark / light)。auto なら Linux の設定から決める。決められない・keep なら空
+windows_theme() {
+  case "$WINPOD_WIN_THEME" in
+    dark|light) echo "$WINPOD_WIN_THEME" ;;
+    auto)
+      local cs; cs="$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null)" || return 0
+      [[ $cs == *dark* ]] && echo dark || echo light ;;
+  esac
+}
+
+# ユーザーの権限でできるWindowsの設定 (色・応答不可の自動オン) を、Windows側の一度きりの作業として渡す。
+# 作業は「名前と内容」ごとに1回だけ実行されるので、前回渡した内容と違うときだけ、実行要求の時刻を付けて書き直す
+# (時刻が無いと、ダーク→ライト→ダークと戻したときに、実行済みとみなされて動かない)
+write_user_settings_task() {
+  local theme dnd body applied="$WINPOD_HOME/user-settings.applied" task="$SHARE_DIR/tasks/05-user-settings.ps1"
+  theme="$(windows_theme)"
+  [[ $WINPOD_WIN_AUTO_DND == off ]] && dnd=1 || dnd=0
+  [[ -z $theme && $dnd == 0 ]] && return 0
+  body="\$theme = '$theme'; \$noAutoDnd = $dnd"
+  [[ -f $applied && "$(<"$applied")" == "$body" && -f $task ]] && return 0
+  mkdir -p "$SHARE_DIR/tasks"
+  {
+    printf '\xEF\xBB\xBF'
+    echo "# 実行要求: $(date '+%F %T')"
+    echo "$body"
+    cat <<'PS1'
+# 色: アプリ(LINEなど)とWindowsの両方。変わったことを開いているアプリに知らせる
+if ($theme) {
+  $k = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+  if (-not (Test-Path $k)) { New-Item -Path $k | Out-Null }   # -Force で作ると既にある値が消えるので使わない
+  $v = [int]($theme -eq 'light')
+  Set-ItemProperty -Path $k -Name AppsUseLightTheme -Type DWord -Value $v
+  Set-ItemProperty -Path $k -Name SystemUsesLightTheme -Type DWord -Value $v
+  Add-Type -Namespace LvT -Name Win -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr h, uint m, UIntPtr w, string l, uint f, uint t, out UIntPtr r);'
+  $r = [UIntPtr]::Zero
+  [void][LvT.Win]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'ImmersiveColorSet', 2, 3000, [ref]$r)
+}
+# 応答不可を自動でオンにする条件を切る (設定 → システム → 通知 →「応答不可を自動的にオンにする」のチェックを外すのと同じ)。
+# 条件ごとに CloudStore の値 (バイナリ) がある: 16バイトの見出し (02 00 00 00 + 更新時刻 8バイト + 00 00 00 00) のあと
+# 43 42 01 00 C2 0A 01 と続き、自動でオンのときだけその後に C2 14 01 が入る。これを取り除き、更新時刻を今にする
+if ($noAutoDnd) {
+  $c = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\Cache\DefaultAccount'
+  $on = [byte[]](0x43, 0x42, 0x01, 0x00, 0xC2, 0x0A, 0x01, 0xC2, 0x14, 0x01)
+  foreach ($m in 'fullscreen', 'game', 'presentation', 'postoobe') {
+    $k = Join-Path $c ('$quietmoment' + $m + '$windows.data.notifications.quietmoment\Current')
+    if (-not (Test-Path -LiteralPath $k)) { continue }
+    $d = [byte[]](Get-ItemProperty -LiteralPath $k).Data
+    if ($d.Length -lt 27) { continue }
+    $match = $true
+    for ($i = 0; $i -lt $on.Length; $i++) { if ($d[16 + $i] -ne $on[$i]) { $match = $false; break } }
+    if (-not $match) { continue }
+    $new = [byte[]]($d[0..3] + [BitConverter]::GetBytes((Get-Date).ToFileTimeUtc()) + $d[12..22] + $d[26..($d.Length - 1)])
+    Set-ItemProperty -LiteralPath $k -Name Data -Type Binary -Value $new
+  }
+}
+PS1
+  } >"$task"
+  printf '%s' "$body" >"$applied"
+}
+
 cmd_run() {
   require_tools; require_freerdp; require_app
   [[ -f "$INSTALLED_STAMP" ]] || die "まだインストールされていません。'winpod install' を先に実行してください。"
@@ -1675,7 +1738,7 @@ cmd_run() {
   # linevm で作ったVM: 古い常駐スクリプトが探す名前でも置き、共有フォルダも旧名で見せる (新しい版に入れ替わるまで)
   local -a legacy=()
   if (( WINPOD_LEGACY )); then cp "$SHARE_DIR/winpod-shell.ps1" "$SHARE_DIR/linevm-shell.ps1"; legacy=("/drive:linevm,$SHARE_DIR"); fi
-  write_keys_conf; write_app_conf
+  write_keys_conf; write_app_conf; write_user_settings_task
   local -a env=()
   # SDL_APP_ID: Wayland上のアプリIDをメニュー項目(StartupWMClass=winpod-line)と揃え、Dockにアイコンを出す
   # SDL_MOUSE_FOCUS_CLICKTHROUGH: 別のウィンドウから戻ったときの1回目のクリックもLINEに渡す
@@ -2161,6 +2224,8 @@ ${C_B}winpod $VERSION${C_0} - Windowsアプリ(既定はLINE)を仮想マシン�
   WINPOD_CPUS=$WINPOD_CPUS              仮想CPU数
   WINPOD_DISK_GB=$WINPOD_DISK_GB         ディスク(GB)
   WINPOD_WINDOW_SIZE=$WINPOD_WINDOW_SIZE   最初に開くウィンドウの大きさ
+  WINPOD_WIN_THEME=$WINPOD_WIN_THEME          Windowsの色 (auto: Linuxに合わせる / dark / light / keep)。次の winpod で反映
+  WINPOD_WIN_AUTO_DND=$WINPOD_WIN_AUTO_DND        off: 「応答不可」を自動でオンにしない (全画面のLINEで通知が止まらないように)
   WINPOD_WIN_PAGEFILE=$WINPOD_WIN_PAGEFILE       Windowsのページファイル (off で無効。変更後は winpod tune)
   WINPOD_IME_TOGGLE_KEYS=$WINPOD_IME_TOGGLE_KEYS   日本語入力オン/オフの追加キー (lshift-tap, ctrl-colon)
   WINPOD_MOZC_KEYS=$WINPOD_MOZC_KEYS          on: 日本語入力中の Ctrl+. / Ctrl+, をカタカナ / 英数 変換に

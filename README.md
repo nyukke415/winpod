@@ -16,6 +16,8 @@ Wineではなく、QEMU/KVM の仮想マシンで本物のWindowsを動かし、
 - ウィンドウの大きさを変えると、中のLINEもぴったりの大きさに組み直されます（狭くしても表示が切れません）
 - **通知が来ると、DockのLINEのアイコンが目立つ**（Windowsでタスクバーのアイコンがオレンジになるのと同じ合図）。LINEのウィンドウに戻ると元に戻ります
 - 別のウィンドウで作業している間も、LINEの通知音が鳴ります
+- Windowsが「応答不可」を自動でオンにしないようにします（LINEはWindowsの中で画面いっぱいに出ているので「全画面のアプリ」とみなされ、そのままだと通知が止まり、LINEで通知をオンにすることもできません）
+- Windowsの色（ダーク / ライト）をLinuxの設定に合わせます。LINEの設定でダークを選べるようになります
 - LINEの中で最小化や閉じるを押しても、すぐに表示し直すので「どこかに消える」ことがありません
 
 **Linuxの機器や入力をそのまま使う**
@@ -197,6 +199,8 @@ WINPOD_SPEAKER_DEVICE=alsa_output...   # 使うスピーカー（空ならLinux�
 WINPOD_KEYBOARD=auto          # キーボード配列: jp / us / Windowsの配列ID（例 0x00000407）/ auto（Linuxの設定から）
 WINPOD_TIMEZONE=auto          # Windowsのタイムゾーン名（例 "Tokyo Standard Time"）/ auto（Linuxの設定から。インストール時だけ使う）
 WINPOD_LANG=ja-JP             # Windowsの言語と地域（ISOの言語と同じにする）
+WINPOD_WIN_THEME=auto         # Windowsの色: auto（Linux＝GNOMEの color-scheme に合わせる）/ dark / light / keep（変えない）。次の winpod で反映
+WINPOD_WIN_AUTO_DND=off       # off: 「応答不可」を自動でオンにする条件（全画面・ゲーム・画面の複製・更新後1時間）を切る / keep: 変えない
 WINPOD_WIN_PAGEFILE=off       # Windowsのページファイルを無効にする（SSDへの書き込みを減らす。変更後は winpod tune）
 WINPOD_SHIFT0_TILDE=on        # Shift+0 で「~」（Linuxの日本語配列と同じ）
 WINPOD_IME_TOGGLE_KEYS=lshift-tap,ctrl-colon   # 日本語入力オン/オフの追加キー（左Shift単独押し / Ctrl+:）
