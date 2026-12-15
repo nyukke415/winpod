@@ -1068,7 +1068,8 @@ build_qemu() {
     )
   else
     # ヘッドレス。音声・マイク・IMEはRDP経由でホスト(Linux)側を使うのでVMに音源は付けない
-    args+=( -display none -vga std -boot order=c )
+    # USBの差し口 (qemu-xhci) は winpod camera でカメラを渡すために付ける (q35 では後から差し口を足せない)
+    args+=( -display none -vga std -boot order=c -device qemu-xhci,id=xhci )
   fi
   printf '%s\0' "${args[@]}"
 }
