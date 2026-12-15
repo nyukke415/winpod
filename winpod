@@ -72,6 +72,7 @@ WINPOD_SCROLL_LOCAL="${WINPOD_SCROLL_LOCAL:-on}"   # on: スクロールの向�
                                                   #   タッチパッドの向きを元に戻して送るので、LINEの中だけ逆になる。FreeRDPの設定 UseLocalMouseScrollDirection)
 WINPOD_CAMERA="${WINPOD_CAMERA:-auto}"           # winpod camera on で Windows に渡すカメラ: auto (USBのカメラを探す) / ベンダーID:プロダクトID (例 5986:2113)
 WINPOD_ECHO_CANCEL="${WINPOD_ECHO_CANCEL:-off}"  # on: 通話でスピーカーの音をマイクが拾って相手に返す(ハウリング)のを、Linux側で取り除く
+                                                  #   (マイクとスピーカーを同じ時計で動かす設定が要る。README の「通話のハウリング」)
                                                   #   (PipeWire の echo-cancel。RDPの音の遅れがあるので、Windows側のLINEのエコー除去では取り切れない)
 
 # Windows のインストールISO。
@@ -1190,8 +1191,9 @@ echo_cancel_start() {
   pkill -f -- "node.name = \"$tag-source\"" 2>/dev/null && sleep 0.5
   [[ $WINPOD_ECHO_CANCEL == on ]] || return 0
   have pw-cli && have wpctl || { warn "pw-cli / wpctl が無いので、エコー除去を使わずに開きます。"; return 0; }
-  # node.latency: 処理の単位を約21ミリ秒にする。標準の10ミリ秒では、ノートPCのスピーカーで音切れ(xrun)が1秒に数回起き、音が割れた
-  local lat='node.latency = "1024/48000"'
+  # マイクとスピーカーが別々の時計(PipeWire のドライバー)で動いていると、突き合わせがずれて音が大きく割れる。
+  # 同じサウンドカードなら、WirePlumber の設定で両方に同じ node.group を付けて、同じ時計で動かすこと (README)
+  local lat=''
   local args="{ library.name = aec/libspa-aec-webrtc"
   args+=" capture.props = { node.name = \"$tag-capture\" node.passive = true $lat${WINPOD_MIC_DEVICE:+ target.object = \"$WINPOD_MIC_DEVICE\"} }"
   args+=" source.props = { node.name = \"$tag-source\" node.description = \"winpod (echo cancel)\" $lat }"

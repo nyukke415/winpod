@@ -198,7 +198,7 @@ WINPOD_DISK_GB=64             # 仮想ディスクの大きさ(GB)
 WINPOD_WINDOW_SIZE=1000x900   # 最初に開くウィンドウの大きさ
 WINPOD_MIC_DEVICE=alsa_input.usb-...   # 使うマイク（空ならLinuxの既定。一覧は winpod mics）
 WINPOD_SPEAKER_DEVICE=alsa_output...   # 使うスピーカー（空ならLinuxの既定）
-WINPOD_ECHO_CANCEL=off        # on で、通話で、スピーカーの音をマイクが拾って相手に返す（ハウリング）のを Linux 側で取り除く（PipeWire の echo-cancel）
+WINPOD_ECHO_CANCEL=off        # on で、通話で、スピーカーの音をマイクが拾って相手に返す（ハウリング）のを Linux 側で取り除く（PipeWire の echo-cancel。下の注意を参照）
 WINPOD_SCROLL_LOCAL=on        # スクロールの向きを Linux と同じにする（FreeRDP の設定 UseLocalMouseScrollDirection を書く）
 WINPOD_KEYBOARD=auto          # キーボード配列: jp / us / Windowsの配列ID（例 0x00000407）/ auto（Linuxの設定から）
 WINPOD_TIMEZONE=auto          # Windowsのタイムゾーン名（例 "Tokyo Standard Time"）/ auto（Linuxの設定から。インストール時だけ使う）
@@ -338,3 +338,20 @@ winpod shutdown
 ## ライセンス
 
 [MIT License](LICENSE)
+
+## 通話のハウリング（WINPOD_ECHO_CANCEL）
+ノートPCの内蔵マイクとスピーカーで通話すると、相手の声をマイクが拾って返し、ハウリングすることがあります。`WINPOD_ECHO_CANCEL=on` にすると、Linux 側（PipeWire の echo-cancel）でエコーを取り除いてから Windows に送ります。
+
+注意: マイクとスピーカーが別々の時計（PipeWire のドライバー）で動いていると、エコー除去の突き合わせがずれて音が大きく割れます（`pw-top` でエコー除去の行の ERR が増え続けます）。
+同じサウンドカードのマイクとスピーカーなら、WirePlumber の設定で両方に同じ `node.group` を付けると同じ時計で動きます。例（`~/.config/wireplumber/wireplumber.conf.d/51-audio-group.conf`。`pci-0000_00_1f.3` は `wpctl status` と `pw-cli i <番号>` の node.name で調べて置き換える）:
+
+```
+monitor.alsa.rules = [
+  {
+    matches = [ { node.name = "~alsa_(input|output)\\.pci-0000_00_1f\\.3\\..*" } ]
+    actions = { update-props = { node.group = "internal-audio" } }
+  }
+]
+```
+
+書いたら `systemctl --user restart wireplumber` し、LINE を開き直します。
