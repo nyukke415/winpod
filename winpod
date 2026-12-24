@@ -1159,10 +1159,35 @@ windows_timezone() {
 rdp_env_name() { echo "WINPOD_RDP_ARGS_${WINPOD_RDP_PORT}"; }
 # 動いている FreeRDP を探すときの pgrep -f の正規表現 (古い版のように /v: を直接渡したものも含む)
 rdp_pattern() { echo "^[^ ]*freerdp[^ ]* (/v:127\.0\.0\.1:${WINPOD_RDP_PORT} |/args-from:env:$(rdp_env_name)\$)"; }
+# SDL版FreeRDP (sdl-freerdp) に組み込みのショートカットを無効にするための、winpod 専用の設定フォルダを作る。
+# 既定では 右Shift+Enter で全画面、右Shift+D で切断などになり、LINEの改行(Shift+Enter)や大文字の入力とぶつかる。
+# 変える方法は sdl-freerdp.json だけで、場所は XDG_CONFIG_HOME でしか選べない。利用者の ~/.config/freerdp には触れず、
+# このフォルダを FreeRDP にだけ見せる。窓枠(GTK)なども XDG_CONFIG_HOME の設定を読むので、freerdp 以外は元の設定へのリンクを置く
+FREERDP_CONFIG_HOME="$WINPOD_HOME/freerdp-config"
+write_freerdp_config() {
+  local real="${XDG_CONFIG_HOME:-$HOME/.config}" e
+  mkdir -p "$FREERDP_CONFIG_HOME/freerdp" || return 1
+  for e in "$FREERDP_CONFIG_HOME"/* "$FREERDP_CONFIG_HOME"/.[!.]*; do   # 前回のリンクを消す (リンク先には触れない)
+    if [[ -L $e ]]; then rm -f "$e"; fi
+  done
+  for e in "$real"/* "$real"/.[!.]*; do
+    [[ -e $e && ${e##*/} != freerdp && ! -e $FREERDP_CONFIG_HOME/${e##*/} ]] || continue
+    ln -s "$e" "$FREERDP_CONFIG_HOME/${e##*/}" || return 1
+  done
+  # KMOD_NONE が正式な「無効」(FreeRDP 3.17.2 以降)。それより古い版は KMOD_NONE を知らずに読み飛ばすので、単独だと
+  # 「修飾キーなし」= ただの Enter で全画面になってしまう。並べたキーは「全部押したとき」の意味なので、
+  # 左右の Ctrl・Alt・Super を並べておけば、古い版でも普段の入力では働かない
+  printf '%s\n' '{ "SDL_KeyModMask": ["KMOD_NONE", "KMOD_LCTRL", "KMOD_RCTRL", "KMOD_LALT", "KMOD_RALT", "KMOD_LGUI", "KMOD_RGUI"] }' \
+    >"$FREERDP_CONFIG_HOME/freerdp/sdl-freerdp.json"
+}
 start_freerdp() {
   local -a pre=()
   while [[ $1 != -- ]]; do pre+=("$1"); shift; done; shift
   local rdp="$1"; shift
+  if [[ $rdp == sdl-* ]]; then
+    if write_freerdp_config; then export XDG_CONFIG_HOME="$FREERDP_CONFIG_HOME"
+    else warn "FreeRDP のショートカットを無効にできませんでした (右Shift+Enter で全画面になります)"; fi
+  fi
   local IFS=$'\n'
   export "$(rdp_env_name)=$*"
   exec "${pre[@]}" "$rdp" "/args-from:env:$(rdp_env_name)"   # 呼び出し側は & で裏に回すこと (このシェルは FreeRDP に置き換わる)

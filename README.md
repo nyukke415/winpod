@@ -42,6 +42,7 @@ Wineではなく、QEMU/KVM の仮想マシンで本物のWindowsを動かし、
 - LINEのマイクの使用許可が、通常の設定だけでは出ない（LINEはパッケージアプリとしても登録されるため）→ 両方に許可を出す
 - Linuxでコピーした画像（PNG）は、ディストリ版のFreeRDPではWindowsに空のデータとして渡り、貼り付けられない → コピーされた画像をPNGとBMPの両方で出し直す（Linuxのアプリは今まで通りPNGで受け取る）
 - Windowsの中ではLINEがいつも前面にあるため、Linuxで別のウィンドウを使っていてもLINEが「見られている」と判断し、通知音を鳴らさない → LINEのウィンドウから離れている間は、Windowsの中でもLINEを前面から外す
+- SDL版の FreeRDP は 右Shift+Enter で全画面、右Shift+D で切断などのショートカットを持ち、LINEの改行（Shift+Enter）や大文字の入力とぶつかる → winpod が開くウィンドウでだけ無効にする（`~/.config/freerdp` の設定は変えない）
 - 一時停止から再開すると、Windowsの時計が遅れる → 接続のたびに自動で時刻を合わせる
 
 **安全・手軽**
